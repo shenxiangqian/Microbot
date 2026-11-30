@@ -122,7 +122,7 @@ public class Microbot {
     }
 
     /**
-     * Reactive unreachable-interaction recovery. When the game prints "I can't reach that!"
+     * Reactive unreachable-interaction recovery. When the game prints "I can't reach that!aaa"
      * (a shut door or wall between the player and a clicked NPC/object), the next interact call
      * routes through the walker — which opens doors — before re-clicking. ON by default since
      * 2026-08-08: it was off, nothing in the repo enabled it, and the only recovery path in the
