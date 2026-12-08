@@ -88,7 +88,7 @@ tasks.register<JavaExec>("run") {
     description = "Run RuneLite client"
 
     classpath = sourceSets.main.get().runtimeClasspath
-    mainClass.set("net.runelite.client.RuneLite")
+    mainClass.set("net.runelite.client.MicrobotLauncher")
 
     jvmArgs(
         "-Dfile.encoding=UTF-8",
@@ -119,7 +119,7 @@ tasks.register<JavaExec>("runDebug") {
     description = "Run RuneLite client with JDWP debug"
 
     classpath = sourceSets.main.get().runtimeClasspath
-    mainClass.set("net.runelite.client.RuneLite")
+    mainClass.set("net.runelite.client.MicrobotLauncher")
 
     // same JVM args you need normally
     jvmArgs(
@@ -136,7 +136,7 @@ tasks.register<JavaExec>("runTest") {
     description = "Run client in test mode — auto-login, enable target plugin, write results, exit"
 
     classpath = sourceSets.main.get().runtimeClasspath
-    mainClass.set("net.runelite.client.RuneLite")
+    mainClass.set("net.runelite.client.MicrobotLauncher")
 
     jvmArgs(
         "-Dfile.encoding=UTF-8",
@@ -516,7 +516,7 @@ dependencies {
 val shadowJar = tasks.register<Jar>("shadowJar") {
     dependsOn(configurations.runtimeClasspath)
     manifest {
-        attributes["Main-Class"] = "net.runelite.client.RuneLite"
+        attributes["Main-Class"] = "net.runelite.client.MicrobotLauncher"
         // Allows OSXFullScreenAdapter (which extends com.apple.eawt.FullScreenAdapter)
         // to load when launched via `java -jar`. JVM still requires --add-opens to
         // actually subclass the sealed class; manifest covers reflection access.

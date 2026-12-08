@@ -2,6 +2,7 @@
 - [Decision Records](decisions/)
 - [Detection Hardening](DETECTION_HARDENING.md)
 - [Development Setup](development.md)
+- [Microbot 启动包装器中文交接说明](MICROBOT_LAUNCHER_ZH.md)
 - [Installation](installation.md)
 - [API Overview](../runelite-client/src/main/java/net/runelite/client/plugins/microbot/api/README.md)
 - [Queryable API Guide](../runelite-client/src/main/java/net/runelite/client/plugins/microbot/api/QUERYABLE_API.md)

@@ -53,6 +53,7 @@ public class HwidAgentTest
 		credentialsFile = new File(randomDatStoreFile.getParentFile(), randomDatStoreFile.getName() + ".credentials");
 		HwidAgent.setCredentialsFileForTesting(credentialsFile);
 		HwidAgent.resetRandomDatForTesting();
+		System.clearProperty(HwidAgent.CHARACTER_ID_PROPERTY);
 	}
 
 	@After
@@ -60,6 +61,7 @@ public class HwidAgentTest
 	{
 		System.clearProperty("microbot.hwid.store");
 		System.clearProperty("microbot.hwid.randomdat.store");
+		System.clearProperty(HwidAgent.CHARACTER_ID_PROPERTY);
 		DeviceIdStore.reset();
 		RandomDatStore.reset();
 		RandomDatTransformer.resetForTesting();
@@ -251,6 +253,15 @@ public class HwidAgentTest
 	{
 		launchedForCharacter("123456");
 		assertEquals("jx/123456", HwidAgent.currentIdentifier());
+	}
+
+	@Test
+	public void launcherCharacterPropertyOverridesLauncherCredentials() throws Exception
+	{
+		launchedForCharacter("saved-character");
+		System.setProperty(HwidAgent.CHARACTER_ID_PROPERTY, "  supplied-character  ");
+
+		assertEquals("jx/supplied-character", HwidAgent.currentIdentifier());
 	}
 
 	@Test

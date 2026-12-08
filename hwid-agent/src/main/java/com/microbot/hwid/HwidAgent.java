@@ -14,6 +14,7 @@ public final class HwidAgent
 	private static final Logger log = Logger.getLogger(HwidAgent.class.getName());
 
 	public static final String TOGGLE_PROPERTY = "microbot.hwid.spoof";
+	public static final String CHARACTER_ID_PROPERTY = "microbot.hwid.character-id";
 	public static final String AGENT_PROPERTY = "microbot.hwid.agent";
 	/** {@link #AGENT_PROPERTY} value once the transformers are registered. */
 	public static final String AGENT_LOADED = "loaded";
@@ -148,6 +149,12 @@ public final class HwidAgent
 
 	static String currentIdentifier()
 	{
+		String launcherCharacterId = System.getProperty(CHARACTER_ID_PROPERTY);
+		if (launcherCharacterId != null && !launcherCharacterId.isBlank())
+		{
+			return "jx/" + launcherCharacterId.trim();
+		}
+
 		String username = vanillaUsername();
 		if (username != null && !username.isBlank())
 		{

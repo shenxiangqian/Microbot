@@ -1,9 +1,9 @@
 <component name="ProjectRunConfigurationManager">
   <configuration default="false" name="Microbot" type="Application" factoryName="Application">
-    <option name="MAIN_CLASS_NAME" value="net.runelite.client.RuneLite" />
+    <option name="MAIN_CLASS_NAME" value="net.runelite.client.MicrobotLauncher" />
     <module name="runelite.client.main" />
+    <option name="PROGRAM_PARAMETERS" value="-developer-mode --proxy-type socks5 --proxy-host 45.78.79.152 --proxy-port 20001 --proxy-user lantianbaiyun --proxy-pass &quot;kaixinba321A!@#&quot; --session-id &quot;14bYc0Rk58sQbd84Z5IKAC&quot; --character-id &quot;341648808&quot; --fps 20 --low-detail --disable-sounds --index 12 --script &quot;Standalone Example&quot;" />
     <shortenClasspath name="ARGS_FILE" />
-    <option name="PROGRAM_PARAMETERS" value="-developer-mode" />
     <option name="VM_PARAMETERS" value="-ea" />
     <method v="2">
       <option name="Make" enabled="true" />
