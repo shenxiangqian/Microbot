@@ -1,0 +1,802 @@
+/*
+ * Copyright (c) 2026
+ * All rights reserved.
+ */
+package net.runelite.client.plugins.trademaster;
+
+import com.google.inject.Provides;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
+import javax.inject.Inject;
+import javax.swing.SwingUtilities;
+import lombok.extern.slf4j.Slf4j;
+import net.runelite.api.Client;
+import net.runelite.api.GameState;
+import net.runelite.api.InventoryID;
+import net.runelite.api.Item;
+import net.runelite.api.ItemContainer;
+import net.runelite.api.Player;
+import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.ClientTick;
+import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.gameval.InterfaceID;
+import net.runelite.api.widgets.Widget;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.game.ItemManager;
+import net.runelite.client.game.WorldService;
+import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.PluginInstantiationException;
+import net.runelite.client.plugins.PluginManager;
+import net.runelite.client.plugins.microbot.Microbot;
+import net.runelite.client.plugins.microbot.api.player.models.Rs2PlayerModel;
+import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
+import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
+import net.runelite.client.ui.ClientUI;
+import net.runelite.client.util.WorldUtil;
+import net.runelite.http.api.worlds.World;
+import net.runelite.http.api.worlds.WorldResult;
+
+@PluginDescriptor(
+	name = "自动交易大师 (Trade Master)",
+	description = "自动回应交易、两阶段确认、银行价值统计及换线悬浮窗",
+	tags = {"trade", "bank", "world", "hop", "交易", "银行"},
+	enabledByDefault = false
+)
+@Slf4j
+public class TradeMasterPlugin extends Plugin
+{
+	private static final int DISPLAY_SWITCHER_MAX_ATTEMPTS = 3;
+	private static final int BANK_CLOSE_STABLE_TICKS = 2;
+	private static final int BANK_CLOSE_MAX_WAIT_TICKS = 12;
+	private static final Set<String> ORDINARY_WORLD_TYPES = Set.of("MEMBERS", "SKILL_TOTAL");
+
+	@Inject
+	private Client client;
+	@Inject
+	private ClientThread clientThread;
+	@Inject
+	private WorldService worldService;
+	@Inject
+	private ItemManager itemManager;
+	@Inject
+	private PluginManager pluginManager;
+	@Inject
+	private ConfigManager configManager;
+	@Inject
+	private TradeMasterConfig config;
+	private final AtomicBoolean hopInProgress = new AtomicBoolean();
+	private final AtomicLong hopOperation = new AtomicLong();
+	private List<BankStack> latestBankSnapshot = Collections.emptyList();
+	private boolean bankSnapshotKnown;
+	private TradeMasterDialog dialog; // EDT only
+	private volatile TradeMasterTradeController tradeController;
+	private volatile ExecutorService bankingExecutor;
+	private volatile Future<?> bankingTask;
+	private volatile long session;
+	private volatile boolean shuttingDown = true;
+	private net.runelite.api.World pendingWorld;
+	private World worldWaitingForBankClose;
+	private int displaySwitcherAttempts;
+	private int bankCloseStableTicks;
+	private int bankCloseWaitTicks;
+	private int targetWorldId;
+	private boolean hopSubmitted;
+	private long hopDeadline;
+	private World hopWorld;
+	private int requestedWorldId;
+	private int hopRetries;
+	private boolean hopRetryPending;
+	private long hopRetryDeadline;
+	private LongSupplier nanoTime = System::nanoTime;
+	private String lastTradeStatus;
+	private boolean lastTradeBusy;
+
+	@Override
+	protected void startUp()
+	{
+		final long activeSession = ++session;
+		shuttingDown = false;
+		tradeController = null;
+		TradeMasterConfigMigration.migrate(configManager);
+		hopInProgress.set(false);
+		bankingExecutor = Executors.newSingleThreadExecutor(task ->
+		{
+			final Thread thread = new Thread(task, "trade-master-banking");
+			thread.setDaemon(true);
+			return thread;
+		});
+		clientThread.invoke(() ->
+		{
+			if (isActive(activeSession))
+			{
+				clearHopState();
+				latestBankSnapshot = Collections.emptyList();
+				bankSnapshotKnown = false;
+				lastTradeStatus = null;
+				tradeController = new TradeMasterTradeController(client, this::findTradePlayer);
+				refreshBankValueFromClient();
+				SwingUtilities.invokeLater(() -> openDialog(activeSession));
+			}
+		});
+	}
+
+	@Override
+	protected void shutDown()
+	{
+		shuttingDown = true;
+		++session;
+		hopInProgress.set(false);
+		hopOperation.incrementAndGet();
+		tradeController = null;
+		final Future<?> task = bankingTask;
+		bankingTask = null;
+		if (task != null)
+		{
+			task.cancel(true);
+		}
+		final ExecutorService executor = bankingExecutor;
+		bankingExecutor = null;
+		if (executor != null)
+		{
+			executor.shutdownNow();
+		}
+		// Plugin lifecycle runs on the EDT; dispose before a new session opens its window.
+		if (dialog != null)
+		{
+			dialog.dispose();
+			dialog = null;
+		}
+	}
+
+	@Provides
+	TradeMasterConfig provideConfig(ConfigManager manager)
+	{
+		return manager.getConfig(TradeMasterConfig.class);
+	}
+
+	private boolean isActive(long activeSession)
+	{
+		return !shuttingDown && session == activeSession;
+	}
+
+	private boolean isHopActive(long activeSession, long operation)
+	{
+		return isActive(activeSession) && hopInProgress.get() && hopOperation.get() == operation;
+	}
+
+	private void openDialog(long activeSession)
+	{
+		if (!isActive(activeSession) || dialog != null)
+		{
+			return;
+		}
+		dialog = new TradeMasterDialog(ClientUI.getFrame(), config.highValueBankThreshold(),
+			world -> lookupWorld(activeSession, world),
+			threshold -> configManager.setConfiguration(TradeMasterConfig.GROUP,
+				TradeMasterConfig.HIGH_VALUE_THRESHOLD_KEY, threshold),
+			enabled -> clientThread.invoke(() ->
+			{
+				final TradeMasterTradeController controller = tradeController;
+				if (isActive(activeSession) && controller != null)
+				{
+					controller.setEnabled(enabled);
+					updateTradeStatus();
+				}
+			}), this::disablePluginFromDialog);
+		dialog.showNextToOwner();
+		clientThread.invoke(() ->
+		{
+			if (isActive(activeSession))
+			{
+				recalculateBankValue();
+			}
+		});
+	}
+
+	private Player findTradePlayer(String name)
+	{
+		final Rs2PlayerModel player = Microbot.getRs2PlayerCache().getStream()
+			.filter(candidate -> TradeMasterTradeController.normalize(candidate.getName()).equals(name))
+			.findFirst().orElse(null);
+		return player == null ? null : player.getPlayer();
+	}
+
+	@Subscribe
+	public void onChatMessage(ChatMessage event)
+	{
+		final TradeMasterTradeController controller = tradeController;
+		if (!shuttingDown && controller != null)
+		{
+			controller.onChatMessage(event, hopInProgress.get() || bankVisible());
+		}
+	}
+
+	@Subscribe
+	public void onClientTick(ClientTick event)
+	{
+		final TradeMasterTradeController controller = tradeController;
+		if (shuttingDown || controller == null)
+		{
+			return;
+		}
+		if (hopInProgress.get() && controller.isBusy())
+		{
+			failHop(session, hopOperation.get(), "检测到交易界面，已取消换线。");
+		}
+		final int destination = targetWorldId > 0 ? targetWorldId : requestedWorldId;
+		if (hopInProgress.get() && (hopSubmitted || hopRetryPending || hopRetries > 0) && destination > 0
+			&& client.getGameState() == GameState.LOGGED_IN && client.getWorld() == destination)
+		{
+			finishWorldHop(session, destination, "已切换至世界 " + destination + "。");
+		}
+		else if (hopSubmitted && nanoTime.getAsLong() - hopDeadline >= 0)
+		{
+			retryHop(session, hopOperation.get(), "换线未完成，请检查游戏内提示。");
+		}
+		if (hopInProgress.get() && hopRetryPending && nanoTime.getAsLong() - hopRetryDeadline >= 0)
+		{
+			hopRetryPending = false;
+			if (hopWorld == null)
+			{
+				requestWorldLookup(session, hopOperation.get(), requestedWorldId);
+			}
+			else
+			{
+				prepareWorldHop(session, hopOperation.get(), hopWorld);
+			}
+		}
+		controller.tick(hopInProgress.get() || bankVisible());
+		updateTradeStatus();
+	}
+
+	private void updateTradeStatus()
+	{
+		final TradeMasterTradeController controller = tradeController;
+		if (shuttingDown || controller == null)
+		{
+			return;
+		}
+		final String status = controller.status(hopInProgress.get() || bankVisible());
+		final boolean busy = controller.isBusy();
+		if (!status.equals(lastTradeStatus) || busy != lastTradeBusy)
+		{
+			lastTradeStatus = status;
+			lastTradeBusy = busy;
+			withDialog(session, window -> window.updateTradeStatus(status, busy));
+		}
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		if (!shuttingDown && event.getGameState() == GameState.LOGIN_SCREEN)
+		{
+			latestBankSnapshot = Collections.emptyList();
+			bankSnapshotKnown = false;
+			recalculateBankValue();
+			if (hopInProgress.get())
+			{
+				failHop(session, hopOperation.get(), "已返回登录界面，换线操作已结束。");
+			}
+		}
+	}
+
+	@Subscribe
+	public void onItemContainerChanged(ItemContainerChanged event)
+	{
+		if (shuttingDown || event.getContainerId() != InventoryID.BANK.getId()
+			|| event.getItemContainer() == null)
+		{
+			return;
+		}
+		captureBankSnapshot(event.getItemContainer());
+		recalculateBankValue();
+	}
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		if (TradeMasterConfig.GROUP.equals(event.getGroup())
+			&& TradeMasterConfig.HIGH_VALUE_THRESHOLD_KEY.equals(event.getKey()))
+		{
+			final long activeSession = session;
+			clientThread.invoke(() ->
+			{
+				if (isActive(activeSession))
+				{
+					recalculateBankValue();
+					withDialog(activeSession, window -> window.updateThreshold(config.highValueBankThreshold()));
+				}
+			});
+		}
+	}
+
+	private void refreshBankValueFromClient()
+	{
+		final ItemContainer bank = client.getItemContainer(InventoryID.BANK);
+		if (client.getGameState() == GameState.LOGGED_IN && bank != null)
+		{
+			captureBankSnapshot(bank);
+		}
+		recalculateBankValue();
+	}
+
+	private void captureBankSnapshot(ItemContainer bank)
+	{
+		final List<BankStack> snapshot = new ArrayList<>();
+		for (Item item : bank.getItems())
+		{
+			if (item != null && item.getId() >= 0 && item.getQuantity() > 0)
+			{
+				snapshot.add(new BankStack(item.getId(), item.getQuantity()));
+			}
+		}
+		latestBankSnapshot = snapshot;
+		bankSnapshotKnown = true;
+	}
+
+	private void recalculateBankValue()
+	{
+		if (!bankSnapshotKnown)
+		{
+			withDialog(session, TradeMasterDialog::showBankValueUnavailable);
+			return;
+		}
+		final int threshold = config.highValueBankThreshold();
+		long totalValue = 0;
+		int qualifyingStacks = 0;
+		for (BankStack stack : latestBankSnapshot)
+		{
+			final long unitPrice = itemManager.getItemPrice(stack.itemId);
+			final long stackValue = unitPrice * stack.quantity;
+			if (unitPrice > 0 && stackValue >= threshold)
+			{
+				totalValue += stackValue;
+				qualifyingStacks++;
+			}
+		}
+		final long total = totalValue;
+		final int count = qualifyingStacks;
+		withDialog(session, window -> window.updateBankValue(total, count, threshold));
+	}
+
+	private void lookupWorld(long activeSession, int worldId)
+	{
+		if (!isActive(activeSession) || !hopInProgress.compareAndSet(false, true))
+		{
+			return;
+		}
+		final long operation = hopOperation.incrementAndGet();
+		clientThread.invoke(() ->
+		{
+			if (isHopActive(activeSession, operation))
+			{
+				requestedWorldId = worldId;
+				hopRetries = 0;
+				hopWorld = null;
+				requestWorldLookup(activeSession, operation, worldId);
+			}
+		});
+	}
+
+	private void requestWorldLookup(long activeSession, long operation, int worldId)
+	{
+		withDialog(activeSession, window -> window.showProgress("正在查询世界 " + worldId + "…"));
+		CompletableFuture.supplyAsync(worldService::getWorlds).whenComplete((result, error) ->
+			SwingUtilities.invokeLater(() -> handleWorldLookup(activeSession, operation, worldId, result, error)));
+	}
+
+	private void handleWorldLookup(long activeSession, long operation, int worldId, WorldResult result, Throwable error)
+	{
+		if (!isHopActive(activeSession, operation) || dialog == null)
+		{
+			return;
+		}
+		if (error != null || result == null)
+		{
+			retryHop(activeSession, operation, "无法获取世界列表。");
+			return;
+		}
+		final World world = result.findWorld(worldId);
+		if (world == null)
+		{
+			failHop(activeSession, operation, "世界 " + worldId + " 不存在。");
+			return;
+		}
+		if (world.getPlayers() < 0)
+		{
+			retryHop(activeSession, operation, "世界 " + worldId + " 当前离线。");
+			return;
+		}
+		final List<String> specialTypes = world.getTypes().stream().map(Enum::name)
+			.filter(type -> !ORDINARY_WORLD_TYPES.contains(type)).sorted().collect(Collectors.toList());
+		final boolean confirmed = specialTypes.isEmpty() || dialog.confirmSpecialWorld(worldId, specialTypes);
+		// A modal confirmation runs a nested EDT loop, during which the plugin can be stopped.
+		if (!isHopActive(activeSession, operation))
+		{
+			return;
+		}
+		if (!confirmed)
+		{
+			clientThread.invoke(() ->
+			{
+				if (isHopActive(activeSession, operation))
+				{
+					clearHopState();
+					withDialog(activeSession, TradeMasterDialog::cancelSubmission);
+				}
+			});
+			return;
+		}
+		clientThread.invoke(() ->
+		{
+			if (isHopActive(activeSession, operation))
+			{
+				hopWorld = world;
+				prepareWorldHop(activeSession, operation, world);
+			}
+		});
+	}
+
+	private void prepareWorldHop(long activeSession, long operation, World world)
+	{
+		if (!validateWorldHop(activeSession, operation, world))
+		{
+			return;
+		}
+		if (!config.depositInventoryBeforeHop() || client.getGameState() == GameState.LOGIN_SCREEN)
+		{
+			queueWorldHop(activeSession, operation, world);
+			return;
+		}
+		withDialog(activeSession, window -> window.showProgress("正在检查背包…"));
+		final ExecutorService executor = bankingExecutor;
+		try
+		{
+			if (executor == null || executor.isShutdown())
+			{
+				failHop(activeSession, operation, "存仓任务不可用，请重新开启插件。");
+				return;
+			}
+			bankingTask = executor.submit(() -> bankInventoryThenHop(activeSession, operation, world));
+		}
+		catch (RejectedExecutionException ex)
+		{
+			failHop(activeSession, operation, "存仓任务已停止，请重试。");
+		}
+	}
+
+	private void bankInventoryThenHop(long activeSession, long operation, World world)
+	{
+		try
+		{
+			if (!isHopActive(activeSession, operation) || Thread.currentThread().isInterrupted())
+			{
+				return;
+			}
+			if (!Rs2Inventory.isEmpty())
+			{
+				withDialog(activeSession, window -> window.showProgress("正在打开银行…"));
+				if (!Rs2Bank.openBank() || !Rs2Bank.isOpen())
+				{
+					throw new IllegalStateException("附近没有可用银行。");
+				}
+				if (!isHopActive(activeSession, operation) || Thread.currentThread().isInterrupted())
+				{
+					return;
+				}
+				withDialog(activeSession, window -> window.showProgress("正在存入背包物品…"));
+				if (!Rs2Bank.depositAll() || !Rs2Inventory.isEmpty())
+				{
+					throw new IllegalStateException("背包物品未完全存入。");
+				}
+			}
+			if (!isHopActive(activeSession, operation) || Thread.currentThread().isInterrupted())
+			{
+				return;
+			}
+			withDialog(activeSession, window -> window.showProgress("正在关闭银行…"));
+			if (Rs2Bank.isOpen() && (!Rs2Bank.closeBank() || Rs2Bank.isOpen()))
+			{
+				throw new IllegalStateException("银行窗口未能关闭。");
+			}
+			clientThread.invoke(() ->
+			{
+				if (isHopActive(activeSession, operation))
+				{
+					worldWaitingForBankClose = world;
+					bankCloseStableTicks = 0;
+					bankCloseWaitTicks = 0;
+					withDialog(activeSession, window -> window.showProgress("等待银行界面完全关闭…"));
+				}
+			});
+		}
+		catch (RuntimeException ex)
+		{
+			if (isHopActive(activeSession, operation) && !Thread.currentThread().isInterrupted())
+			{
+				retryHop(activeSession, operation, ex.getMessage() == null ? "存仓失败。" : ex.getMessage());
+			}
+		}
+	}
+
+	private boolean validateWorldHop(long activeSession, long operation, World world)
+	{
+		if (!isHopActive(activeSession, operation))
+		{
+			return false;
+		}
+		final GameState state = client.getGameState();
+		if (state != GameState.LOGGED_IN && state != GameState.LOGIN_SCREEN)
+		{
+			retryHop(activeSession, operation, "请等待登录完成或返回登录界面后再换线。");
+			return false;
+		}
+		final TradeMasterTradeController controller = tradeController;
+		if (controller != null && controller.isBusy())
+		{
+			failHop(activeSession, operation, "请先完成或取消当前交易，再进行换线。");
+			return false;
+		}
+		if (client.getWorld() == world.getId())
+		{
+			if (hopRetries > 0)
+			{
+				finishWorldHop(activeSession, world.getId(), "已切换至世界 " + world.getId() + "。");
+			}
+			else
+			{
+				failHop(activeSession, operation, "当前已在世界 " + world.getId() + "。");
+			}
+			return false;
+		}
+		return true;
+	}
+
+	private void queueWorldHop(long activeSession, long operation, World world)
+	{
+		if (!validateWorldHop(activeSession, operation, world))
+		{
+			return;
+		}
+		final net.runelite.api.World rsWorld = client.createWorld();
+		rsWorld.setActivity(world.getActivity());
+		rsWorld.setAddress(world.getAddress());
+		rsWorld.setId(world.getId());
+		rsWorld.setPlayerCount(world.getPlayers());
+		rsWorld.setLocation(world.getRegion().getId());
+		rsWorld.setTypes(WorldUtil.toWorldTypes(world.getTypes()));
+		if (client.getGameState() == GameState.LOGIN_SCREEN)
+		{
+			client.changeWorld(rsWorld);
+			finishWorldHop(activeSession, world.getId(), "已选择世界 " + world.getId() + "。");
+			return;
+		}
+		pendingWorld = rsWorld;
+		targetWorldId = world.getId();
+		displaySwitcherAttempts = 0;
+		withDialog(activeSession, window -> window.hopAccepted(world.getId(), "正在切换至世界 " + world.getId() + "…"));
+	}
+
+	@Subscribe
+	public void onGameTick(GameTick event)
+	{
+		if (shuttingDown)
+		{
+			return;
+		}
+		if (worldWaitingForBankClose != null)
+		{
+			if (++bankCloseWaitTicks > BANK_CLOSE_MAX_WAIT_TICKS)
+			{
+				retryHop(session, hopOperation.get(), "银行界面未完全关闭。");
+				return;
+			}
+			if (bankVisible())
+			{
+				bankCloseStableTicks = 0;
+				return;
+			}
+			if (++bankCloseStableTicks >= BANK_CLOSE_STABLE_TICKS)
+			{
+				final World world = worldWaitingForBankClose;
+				worldWaitingForBankClose = null;
+				queueWorldHop(session, hopOperation.get(), world);
+			}
+			return;
+		}
+		if (pendingWorld == null || client.getGameState() != GameState.LOGGED_IN)
+		{
+			return;
+		}
+		final TradeMasterTradeController controller = tradeController;
+		if (controller != null && controller.isBusy())
+		{
+			failHop(session, hopOperation.get(), "检测到交易界面，已取消换线。");
+			return;
+		}
+		final Widget buttons = client.getWidget(InterfaceID.Worldswitcher.BUTTONS);
+		if (buttons == null || buttons.isHidden())
+		{
+			if (displaySwitcherAttempts++ >= DISPLAY_SWITCHER_MAX_ATTEMPTS)
+			{
+				retryHop(session, hopOperation.get(), "无法打开换线界面。");
+				return;
+			}
+			try
+			{
+				client.openWorldHopper();
+			}
+			catch (RuntimeException ex)
+			{
+				retryHop(session, hopOperation.get(), "打开换线界面失败。");
+			}
+			return;
+		}
+		try
+		{
+			client.hopToWorld(pendingWorld);
+			pendingWorld = null;
+			hopSubmitted = true;
+			hopDeadline = nanoTime.getAsLong() + TimeUnit.SECONDS.toNanos(30);
+		}
+		catch (RuntimeException ex)
+		{
+			retryHop(session, hopOperation.get(), "提交换线失败。");
+		}
+	}
+
+	private boolean bankVisible()
+	{
+		return visible(InterfaceID.Bankmain.UNIVERSE) || visible(InterfaceID.Bankmain.ITEMS)
+			|| visible(InterfaceID.BankpinKeypad.UNIVERSE);
+	}
+
+	private boolean visible(int component)
+	{
+		final Widget widget = client.getWidget(component);
+		return widget != null && !widget.isHidden();
+	}
+
+	private void clearHopState()
+	{
+		hopInProgress.set(false);
+		hopOperation.incrementAndGet();
+		resetHopAttempt();
+		hopWorld = null;
+		requestedWorldId = 0;
+		hopRetries = 0;
+	}
+
+	private void resetHopAttempt()
+	{
+		final Future<?> task = bankingTask;
+		bankingTask = null;
+		if (task != null)
+		{
+			task.cancel(true);
+		}
+		pendingWorld = null;
+		worldWaitingForBankClose = null;
+		displaySwitcherAttempts = 0;
+		bankCloseStableTicks = 0;
+		bankCloseWaitTicks = 0;
+		targetWorldId = 0;
+		hopSubmitted = false;
+		hopDeadline = 0;
+		hopRetryPending = false;
+		hopRetryDeadline = 0;
+	}
+
+	private void finishWorldHop(long activeSession, int worldId, String message)
+	{
+		clearHopState();
+		withDialog(activeSession, window ->
+		{
+			window.hopAccepted(worldId, "");
+			window.hopFinished(message);
+		});
+	}
+
+	private void retryHop(long activeSession, long operation, String message)
+	{
+		clientThread.invoke(() ->
+		{
+			if (!isHopActive(activeSession, operation))
+			{
+				return;
+			}
+			final int maxRetries = Math.max(0, config.worldHopRetryCount());
+			if (hopRetries >= maxRetries)
+			{
+				failHop(activeSession, operation, hopRetries == 0 ? message
+					: "换线失败，已重试 " + hopRetries + " 次：" + message);
+				return;
+			}
+			resetHopAttempt();
+			// Invalidate all callbacks from the failed attempt while keeping the request busy.
+			hopOperation.incrementAndGet();
+			final int retry = ++hopRetries;
+			final int interval = Math.max(1, config.worldHopRetryIntervalSeconds());
+			hopRetryDeadline = nanoTime.getAsLong() + TimeUnit.SECONDS.toNanos(interval);
+			hopRetryPending = true;
+			withDialog(activeSession, window -> window.showProgress(message + " " + interval
+				+ " 秒后重试（" + retry + "/" + maxRetries + "）。"));
+		});
+	}
+
+	private void failHop(long activeSession, long operation, String message)
+	{
+		clientThread.invoke(() ->
+		{
+			if (isHopActive(activeSession, operation))
+			{
+				clearHopState();
+				withDialog(activeSession, window -> window.showError(message));
+			}
+		});
+	}
+
+	private void withDialog(long activeSession, Consumer<TradeMasterDialog> action)
+	{
+		SwingUtilities.invokeLater(() ->
+		{
+			if (isActive(activeSession) && dialog != null && dialog.isDisplayable())
+			{
+				action.accept(dialog);
+			}
+		});
+	}
+
+	private void disablePluginFromDialog()
+	{
+		if (shuttingDown)
+		{
+			return;
+		}
+		try
+		{
+			pluginManager.setPluginEnabled(this, false);
+			pluginManager.stopPlugin(this);
+		}
+		catch (PluginInstantiationException ex)
+		{
+			log.warn("Unable to stop Trade Master", ex);
+			if (dialog != null)
+			{
+				dialog.showError("无法停止插件，请在插件列表中关闭。");
+			}
+		}
+	}
+
+	private static final class BankStack
+	{
+		private final int itemId;
+		private final int quantity;
+
+		private BankStack(int itemId, int quantity)
+		{
+			this.itemId = itemId;
+			this.quantity = quantity;
+		}
+	}
+}

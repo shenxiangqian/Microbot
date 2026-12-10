@@ -603,6 +603,14 @@ class MicrobotConfigPanel extends MicrobotPluginPanel {
 
         textField.setBorder(BorderFactory.createEmptyBorder(5, 5, 5, 5));
         textField.setText(configManager.getConfiguration(cd.getGroup().value(), cid.getItem().keyName()));
+        if (cid.getItem().readOnly()) {
+            textField.setEditable(false);
+            textField.setFocusable(false);
+            if (textField instanceof JTextArea) {
+                ((JTextArea) textField).setRows(4);
+            }
+            return textField;
+        }
 
         textField.addFocusListener(new FocusAdapter() {
             @Override

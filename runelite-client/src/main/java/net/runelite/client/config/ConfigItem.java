@@ -47,5 +47,7 @@ public @interface ConfigItem
 
 	boolean secret() default false;
 
+	boolean readOnly() default false;
+
 	String section() default "";
 }

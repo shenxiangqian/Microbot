@@ -1,0 +1,371 @@
+/*
+ * Copyright (c) 2026
+ * All rights reserved.
+ */
+package net.runelite.client.plugins.bankvaluehighlighter;
+
+import com.google.inject.Provides;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
+import javax.inject.Inject;
+import javax.swing.JOptionPane;
+import javax.swing.SwingUtilities;
+import net.runelite.api.events.WidgetLoaded;
+import net.runelite.api.gameval.InterfaceID;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.game.ItemManager;
+import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.ClientUI;
+import net.runelite.client.ui.overlay.OverlayManager;
+
+@PluginDescriptor(
+	name = "银行高价值物品高亮 (Bank Value Highlighter)",
+	description = "高亮银行及可选银行侧背包中的高价值物品堆，显示总价值，并支持物品过滤",
+	tags = {"bank", "value", "highlight", "银行", "价值", "高亮"},
+	enabledByDefault = true
+)
+public class BankValueHighlighterPlugin extends Plugin
+{
+	@Inject
+	private OverlayManager overlayManager;
+	@Inject
+	private BankValueHighlighterOverlay overlay;
+	@Inject
+	private ConfigManager configManager;
+	@Inject
+	private ClientThread clientThread;
+	@Inject
+	private ItemManager itemManager;
+	@Inject
+	private BankValueHighlighterConfig config;
+	@Inject
+	private BankValueHighlighterItemFilter itemFilter;
+	@Inject
+	private BankValueHighlighterCandidateCollector candidateCollector;
+	@Inject
+	private BankValueHighlighterFilterResolver filterResolver;
+	@Inject
+	private BankValueHighlighterSharedConfigStore sharedConfigStore;
+	@Inject
+	private ScheduledExecutorService executor;
+
+	private volatile boolean running;
+	private volatile long session;
+	private final AtomicLong configurationVersion = new AtomicLong();
+	private boolean applyingSharedConfig;
+	private BankValueHighlighterDialog dialog; // EDT only
+	private BankValueHighlighterFilterManagerDialog filterManagerDialog; // EDT only
+
+	@Provides
+	BankValueHighlighterConfig provideConfig(ConfigManager manager)
+	{
+		return manager.getConfig(BankValueHighlighterConfig.class);
+	}
+
+	@Override
+	protected void startUp()
+	{
+		final long activeSession = ++session;
+		running = true;
+		BankValueHighlighterConfigMigration.migrate(configManager);
+		overlayManager.add(overlay);
+		refreshFilter(activeSession);
+	}
+
+	@Override
+	protected void shutDown()
+	{
+		running = false;
+		++session;
+		overlayManager.remove(overlay);
+		SwingUtilities.invokeLater(() ->
+		{
+			if (dialog != null)
+			{
+				dialog.dispose();
+				dialog = null;
+			}
+			if (filterManagerDialog != null)
+			{
+				filterManagerDialog.dispose();
+				filterManagerDialog = null;
+			}
+		});
+	}
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		if (!running || !BankValueHighlighterConfig.GROUP.equals(event.getGroup()))
+		{
+			return;
+		}
+		final long activeSession = session;
+		if (isSharedConfigKey(event.getKey()))
+		{
+			configurationVersion.incrementAndGet();
+			if (!applyingSharedConfig)
+			{
+				writeSharedConfig(activeSession, snapshotConfig());
+			}
+		}
+		if (BankValueHighlighterConfig.FILTERED_ITEMS_KEY.equals(event.getKey()))
+		{
+			refreshFilter(activeSession);
+		}
+		else if (BankValueHighlighterConfig.MANAGE_FILTERED_ITEMS_KEY.equals(event.getKey()))
+		{
+			requestFilterManager(activeSession);
+		}
+		else if (BankValueHighlighterConfig.SELECT_FILTERED_ITEMS_KEY.equals(event.getKey()))
+		{
+			requestCandidates(activeSession);
+		}
+	}
+
+	@Subscribe
+	public void onWidgetLoaded(WidgetLoaded event)
+	{
+		if (running && event.getGroupId() == InterfaceID.BANKMAIN)
+		{
+			syncSharedConfig(session);
+		}
+	}
+
+	private boolean isActive(long activeSession)
+	{
+		return running && session == activeSession;
+	}
+
+	private static boolean isSharedConfigKey(String key)
+	{
+		return BankValueHighlighterConfig.MINIMUM_STACK_VALUE_KEY.equals(key)
+			|| BankValueHighlighterConfig.HIGHLIGHT_BANK_INVENTORY_KEY.equals(key)
+			|| BankValueHighlighterConfig.FILTERED_ITEMS_KEY.equals(key);
+	}
+
+	private BankValueHighlighterSharedConfig snapshotConfig()
+	{
+		return new BankValueHighlighterSharedConfig(config.minimumStackValue(),
+			config.highlightBankInventory(), config.filteredItems());
+	}
+
+	private void writeSharedConfig(long activeSession, BankValueHighlighterSharedConfig snapshot)
+	{
+		final long writeVersion = configurationVersion.get();
+		executor.execute(() ->
+		{
+			if (isActive(activeSession) && configurationVersion.get() == writeVersion)
+			{
+				sharedConfigStore.write(snapshot);
+			}
+		});
+	}
+
+	private void syncSharedConfig(long activeSession)
+	{
+		final long requestedVersion = configurationVersion.get();
+		final BankValueHighlighterSharedConfig localSnapshot = snapshotConfig();
+		executor.execute(() ->
+		{
+			if (!isActive(activeSession))
+			{
+				return;
+			}
+			final Optional<BankValueHighlighterSharedConfig> shared = sharedConfigStore.read();
+			if (!shared.isPresent())
+			{
+				sharedConfigStore.write(localSnapshot);
+				return;
+			}
+			clientThread.invoke(() -> applySharedConfig(activeSession, requestedVersion, shared.get()));
+		});
+	}
+
+	private void applySharedConfig(long activeSession, long requestedVersion,
+		BankValueHighlighterSharedConfig shared)
+	{
+		if (!isActive(activeSession) || configurationVersion.get() != requestedVersion)
+		{
+			return;
+		}
+		applyingSharedConfig = true;
+		try
+		{
+			setConfigurationIfChanged(BankValueHighlighterConfig.MINIMUM_STACK_VALUE_KEY,
+				config.minimumStackValue(), shared.getMinimumStackValue());
+			setConfigurationIfChanged(BankValueHighlighterConfig.HIGHLIGHT_BANK_INVENTORY_KEY,
+				config.highlightBankInventory(), shared.isHighlightBankInventory());
+			setConfigurationIfChanged(BankValueHighlighterConfig.FILTERED_ITEMS_KEY,
+				config.filteredItems(), shared.getFilteredItems());
+			itemFilter.update(shared.getFilteredItems());
+		}
+		finally
+		{
+			applyingSharedConfig = false;
+		}
+	}
+
+	private void setConfigurationIfChanged(String key, Object currentValue, Object newValue)
+	{
+		if (!java.util.Objects.equals(currentValue, newValue))
+		{
+			configManager.setConfiguration(BankValueHighlighterConfig.GROUP, key, newValue);
+		}
+	}
+
+	private void refreshFilter(long activeSession)
+	{
+		clientThread.invoke(() ->
+		{
+			if (isActive(activeSession))
+			{
+				itemFilter.update(config.filteredItems());
+			}
+		});
+	}
+
+	private void requestCandidates(long activeSession)
+	{
+		clientThread.invoke(() ->
+		{
+			if (!isActive(activeSession))
+			{
+				return;
+			}
+			itemFilter.update(config.filteredItems());
+			final BankValueHighlighterCandidateSnapshot snapshot = candidateCollector.collect();
+			SwingUtilities.invokeLater(() -> showCandidates(activeSession, snapshot));
+		});
+	}
+
+	private void requestFilterManager(long activeSession)
+	{
+		clientThread.invoke(() ->
+		{
+			if (!isActive(activeSession))
+			{
+				return;
+			}
+			final List<BankValueHighlighterFilteredItem> items =
+				filterResolver.resolveAll(config.filteredItems());
+			SwingUtilities.invokeLater(() -> showFilterManager(activeSession, items));
+		});
+	}
+
+	private void showFilterManager(long activeSession,
+		List<BankValueHighlighterFilteredItem> items)
+	{
+		if (!isActive(activeSession))
+		{
+			return;
+		}
+		if (filterManagerDialog != null)
+		{
+			filterManagerDialog.dispose();
+		}
+		filterManagerDialog = new BankValueHighlighterFilterManagerDialog(ClientUI.getFrame(), items,
+			input -> resolveManualFilter(activeSession, input),
+			updated -> saveManagedFilters(activeSession, updated));
+		filterManagerDialog.setVisible(true);
+	}
+
+	private void resolveManualFilter(long activeSession, String input)
+	{
+		clientThread.invoke(() ->
+		{
+			if (!isActive(activeSession))
+			{
+				return;
+			}
+			final BankValueHighlighterFilterResolver.Resolution result = filterResolver.resolve(input);
+			SwingUtilities.invokeLater(() ->
+			{
+				if (isActive(activeSession) && filterManagerDialog != null
+					&& filterManagerDialog.isDisplayable())
+				{
+					filterManagerDialog.completeAdd(result);
+				}
+			});
+		});
+	}
+
+	private void saveManagedFilters(long activeSession,
+		List<BankValueHighlighterFilteredItem> items)
+	{
+		clientThread.invoke(() ->
+		{
+			if (isActive(activeSession))
+			{
+				saveFilteredItems(filterResolver.format(items));
+			}
+		});
+	}
+
+	private void showCandidates(long activeSession, BankValueHighlighterCandidateSnapshot snapshot)
+	{
+		if (!isActive(activeSession))
+		{
+			return;
+		}
+		if (!snapshot.isBankOpen())
+		{
+			JOptionPane.showMessageDialog(ClientUI.getFrame(), "请先打开银行。",
+				"选择过滤物品", JOptionPane.INFORMATION_MESSAGE);
+			return;
+		}
+		final List<BankValueHighlighterCandidate> candidates = snapshot.getCandidates();
+		if (candidates.isEmpty())
+		{
+			JOptionPane.showMessageDialog(ClientUI.getFrame(), "当前银行和背包中没有符合高亮条件的物品。",
+				"选择过滤物品", JOptionPane.INFORMATION_MESSAGE);
+			return;
+		}
+		if (dialog != null)
+		{
+			dialog.dispose();
+		}
+		dialog = new BankValueHighlighterDialog(ClientUI.getFrame(), itemManager, candidates,
+			selected -> saveSelection(activeSession, candidates, selected),
+			() -> requestCandidates(activeSession));
+		dialog.setVisible(true);
+	}
+
+	private void saveSelection(long activeSession, List<BankValueHighlighterCandidate> candidates,
+		Set<Integer> selected)
+	{
+		clientThread.invoke(() ->
+		{
+			if (!isActive(activeSession))
+			{
+				return;
+			}
+			final List<BankValueHighlighterFilteredItem> merged =
+				new ArrayList<>(filterResolver.resolveAll(config.filteredItems()));
+			for (BankValueHighlighterCandidate candidate : candidates)
+			{
+				if (selected.contains(candidate.getCanonicalId()))
+				{
+					merged.add(new BankValueHighlighterFilteredItem(candidate.getCanonicalId(),
+						candidate.getDisplayItemId(), candidate.getName()));
+				}
+			}
+			saveFilteredItems(filterResolver.format(merged));
+		});
+	}
+
+	private void saveFilteredItems(String value)
+	{
+		itemFilter.update(value);
+		configManager.setConfiguration(BankValueHighlighterConfig.GROUP,
+			BankValueHighlighterConfig.FILTERED_ITEMS_KEY, value);
+	}
+}

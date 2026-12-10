@@ -46,6 +46,7 @@ import net.runelite.client.config.Range;
 import net.runelite.client.config.Units;
 import net.runelite.client.config.*;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.events.ExternalPluginsChanged;
 import net.runelite.client.events.PluginChanged;
 import net.runelite.client.events.ProfileChanged;
@@ -119,6 +120,7 @@ class ConfigPanel extends PluginPanel
 	private final Provider<FontPanel> fontPanelProvider;
 
 	private final TitleCaseListCellRenderer listCellRenderer = new TitleCaseListCellRenderer();
+	private final Map<String, JTextComponent> readOnlyTextFields = new HashMap<>();
 
 	private final FixedWidthPanel mainPanel;
 	private final JLabel title;
@@ -243,6 +245,7 @@ class ConfigPanel extends PluginPanel
 	private void rebuild()
 	{
 		mainPanel.removeAll();
+		readOnlyTextFields.clear();
 
 
 		ConfigDescriptor cd = pluginConfig.getConfigDescriptor();
@@ -337,7 +340,11 @@ class ConfigPanel extends PluginPanel
 				configEntryName.setToolTipText("<html>" + name + ":<br>" + description + "</html>");
 			}
 			PluginListItem.addLabelPopupMenu(configEntryName, createResetMenuItem(pluginConfig, cid));
-			item.add(configEntryName, BorderLayout.CENTER);
+			final boolean isButtonItem = cid.getType() == ConfigButton.class;
+			if (!isButtonItem)
+			{
+				item.add(configEntryName, BorderLayout.CENTER);
+			}
 
 			if (cid.getType() == boolean.class)
 			{
@@ -354,6 +361,10 @@ class ConfigPanel extends PluginPanel
 			else if (cid.getType() == String.class)
 			{
 				item.add(createTextField(cd, cid), BorderLayout.SOUTH);
+			}
+			else if (cid.getType() == ConfigButton.class)
+			{
+				item.add(createActionButton(cd, cid), BorderLayout.CENTER);
 			}
 			else if (cid.getType() == Color.class)
 			{
@@ -544,6 +555,17 @@ class ConfigPanel extends PluginPanel
 
 		textField.setBorder(BorderFactory.createEmptyBorder(5, 5, 5, 5));
 		textField.setText(configManager.getConfiguration(cd.getGroup().value(), cid.getItem().keyName()));
+		if (cid.getItem().readOnly())
+		{
+			textField.setEditable(false);
+			textField.setFocusable(false);
+			if (textField instanceof JTextArea)
+			{
+				((JTextArea) textField).setRows(4);
+			}
+			readOnlyTextFields.put(cid.getItem().keyName(), textField);
+			return textField;
+		}
 
 		textField.addFocusListener(new FocusAdapter()
 		{
@@ -669,6 +691,14 @@ class ConfigPanel extends PluginPanel
 		});
 
 		return box;
+	}
+
+	private JButton createActionButton(ConfigDescriptor cd, ConfigItemDescriptor cid)
+	{
+		final JButton button = new JButton(cid.getItem().name());
+		button.addActionListener(event -> configManager.setConfiguration(
+			cd.getGroup().value(), cid.getItem().keyName(), new ConfigButton(UUID.randomUUID().toString())));
+		return button;
 	}
 
 	private HotkeyButton createKeybind(ConfigDescriptor cd, ConfigItemDescriptor cid)
@@ -870,6 +900,21 @@ class ConfigPanel extends PluginPanel
 			pluginList.getMuxer().popState();
 		}
 		SwingUtilities.invokeLater(this::rebuild);
+	}
+
+	@Subscribe
+	private void onConfigChanged(ConfigChanged event)
+	{
+		if (pluginConfig == null
+			|| !pluginConfig.getConfigDescriptor().getGroup().value().equals(event.getGroup()))
+		{
+			return;
+		}
+		final JTextComponent textField = readOnlyTextFields.get(event.getKey());
+		if (textField != null)
+		{
+			SwingUtilities.invokeLater(() -> textField.setText(MoreObjects.firstNonNull(event.getNewValue(), "")));
+		}
 	}
 
 	@Subscribe

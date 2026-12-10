@@ -37,10 +37,21 @@ public interface OfferAllFirstConfig extends Config
 		keyName = "onlyInTrade",
 		name = "仅交易界面生效",
 		description = "开启后，只有在交易（Trade）界面打开时才会把 Offer All 移到菜单顶部；关闭后，只要右键菜单中出现 Offer All 就会置顶",
-	position = 1
+		position = 1
 	)
 	default boolean onlyInTrade()
 	{
 		return false;
+	}
+
+	@ConfigItem(
+		keyName = "customDepositAmounts",
+		name = "自定义存入数量",
+		description = "在银行里右键背包物品时，额外添加的存入选项，用逗号分隔多个数量。<br>例如填入 150000,500000，会生成 Deposit-150000 与 Deposit-500000 两个选项。<br>留空则不添加任何自定义选项。",
+		position = 2
+	)
+	default String customDepositAmounts()
+	{
+		return "";
 	}
 }
