@@ -56,9 +56,9 @@ import net.runelite.http.api.worlds.World;
 import net.runelite.http.api.worlds.WorldResult;
 
 @PluginDescriptor(
-	name = "自动交易大师 (Trade Master)",
-	description = "自动回应交易、两阶段确认、银行价值统计及换线悬浮窗",
-	tags = {"trade", "bank", "world", "hop", "交易", "银行"},
+	name = "Trade Master",
+	description = "Automatically handles trades, world hopping, optional pre-hop banking, and bank value statistics",
+	tags = {"trade", "bank", "world", "hop"},
 	enabledByDefault = false
 )
 @Slf4j
@@ -240,17 +240,17 @@ public class TradeMasterPlugin extends Plugin
 		}
 		if (hopInProgress.get() && controller.isBusy())
 		{
-			failHop(session, hopOperation.get(), "检测到交易界面，已取消换线。");
+			failHop(session, hopOperation.get(), "Trade detected; world hop cancelled.");
 		}
 		final int destination = targetWorldId > 0 ? targetWorldId : requestedWorldId;
 		if (hopInProgress.get() && (hopSubmitted || hopRetryPending || hopRetries > 0) && destination > 0
 			&& client.getGameState() == GameState.LOGGED_IN && client.getWorld() == destination)
 		{
-			finishWorldHop(session, destination, "已切换至世界 " + destination + "。");
+			finishWorldHop(session, destination, "Switched to world " + destination + ".");
 		}
 		else if (hopSubmitted && nanoTime.getAsLong() - hopDeadline >= 0)
 		{
-			retryHop(session, hopOperation.get(), "换线未完成，请检查游戏内提示。");
+			retryHop(session, hopOperation.get(), "World hop did not complete. Check the in-game message.");
 		}
 		if (hopInProgress.get() && hopRetryPending && nanoTime.getAsLong() - hopRetryDeadline >= 0)
 		{
@@ -295,7 +295,7 @@ public class TradeMasterPlugin extends Plugin
 			recalculateBankValue();
 			if (hopInProgress.get())
 			{
-				failHop(session, hopOperation.get(), "已返回登录界面，换线操作已结束。");
+				failHop(session, hopOperation.get(), "Returned to the login screen; world hop ended.");
 			}
 		}
 	}
@@ -400,7 +400,7 @@ public class TradeMasterPlugin extends Plugin
 
 	private void requestWorldLookup(long activeSession, long operation, int worldId)
 	{
-		withDialog(activeSession, window -> window.showProgress("正在查询世界 " + worldId + "…"));
+		withDialog(activeSession, window -> window.showProgress("Looking up world " + worldId + "..."));
 		CompletableFuture.supplyAsync(worldService::getWorlds).whenComplete((result, error) ->
 			SwingUtilities.invokeLater(() -> handleWorldLookup(activeSession, operation, worldId, result, error)));
 	}
@@ -413,18 +413,18 @@ public class TradeMasterPlugin extends Plugin
 		}
 		if (error != null || result == null)
 		{
-			retryHop(activeSession, operation, "无法获取世界列表。");
+			retryHop(activeSession, operation, "Unable to load the world list.");
 			return;
 		}
 		final World world = result.findWorld(worldId);
 		if (world == null)
 		{
-			failHop(activeSession, operation, "世界 " + worldId + " 不存在。");
+			failHop(activeSession, operation, "World " + worldId + " does not exist.");
 			return;
 		}
 		if (world.getPlayers() < 0)
 		{
-			retryHop(activeSession, operation, "世界 " + worldId + " 当前离线。");
+			retryHop(activeSession, operation, "World " + worldId + " is currently offline.");
 			return;
 		}
 		final List<String> specialTypes = world.getTypes().stream().map(Enum::name)
@@ -468,20 +468,20 @@ public class TradeMasterPlugin extends Plugin
 			queueWorldHop(activeSession, operation, world);
 			return;
 		}
-		withDialog(activeSession, window -> window.showProgress("正在检查背包…"));
+		withDialog(activeSession, window -> window.showProgress("Checking inventory..."));
 		final ExecutorService executor = bankingExecutor;
 		try
 		{
 			if (executor == null || executor.isShutdown())
 			{
-				failHop(activeSession, operation, "存仓任务不可用，请重新开启插件。");
+				failHop(activeSession, operation, "Banking task unavailable. Restart the plugin.");
 				return;
 			}
 			bankingTask = executor.submit(() -> bankInventoryThenHop(activeSession, operation, world));
 		}
 		catch (RejectedExecutionException ex)
 		{
-			failHop(activeSession, operation, "存仓任务已停止，请重试。");
+			failHop(activeSession, operation, "Banking task stopped. Try again.");
 		}
 	}
 
@@ -495,29 +495,29 @@ public class TradeMasterPlugin extends Plugin
 			}
 			if (!Rs2Inventory.isEmpty())
 			{
-				withDialog(activeSession, window -> window.showProgress("正在打开银行…"));
+				withDialog(activeSession, window -> window.showProgress("Opening bank..."));
 				if (!Rs2Bank.openBank() || !Rs2Bank.isOpen())
 				{
-					throw new IllegalStateException("附近没有可用银行。");
+					throw new IllegalStateException("No bank is available nearby.");
 				}
 				if (!isHopActive(activeSession, operation) || Thread.currentThread().isInterrupted())
 				{
 					return;
 				}
-				withDialog(activeSession, window -> window.showProgress("正在存入背包物品…"));
+				withDialog(activeSession, window -> window.showProgress("Depositing inventory..."));
 				if (!Rs2Bank.depositAll() || !Rs2Inventory.isEmpty())
 				{
-					throw new IllegalStateException("背包物品未完全存入。");
+					throw new IllegalStateException("Not all inventory items were deposited.");
 				}
 			}
 			if (!isHopActive(activeSession, operation) || Thread.currentThread().isInterrupted())
 			{
 				return;
 			}
-			withDialog(activeSession, window -> window.showProgress("正在关闭银行…"));
+			withDialog(activeSession, window -> window.showProgress("Closing bank..."));
 			if (Rs2Bank.isOpen() && (!Rs2Bank.closeBank() || Rs2Bank.isOpen()))
 			{
-				throw new IllegalStateException("银行窗口未能关闭。");
+				throw new IllegalStateException("The bank could not be closed.");
 			}
 			clientThread.invoke(() ->
 			{
@@ -526,7 +526,7 @@ public class TradeMasterPlugin extends Plugin
 					worldWaitingForBankClose = world;
 					bankCloseStableTicks = 0;
 					bankCloseWaitTicks = 0;
-					withDialog(activeSession, window -> window.showProgress("等待银行界面完全关闭…"));
+					withDialog(activeSession, window -> window.showProgress("Waiting for the bank interface to close..."));
 				}
 			});
 		}
@@ -534,7 +534,7 @@ public class TradeMasterPlugin extends Plugin
 		{
 			if (isHopActive(activeSession, operation) && !Thread.currentThread().isInterrupted())
 			{
-				retryHop(activeSession, operation, ex.getMessage() == null ? "存仓失败。" : ex.getMessage());
+				retryHop(activeSession, operation, ex.getMessage() == null ? "Banking failed." : ex.getMessage());
 			}
 		}
 	}
@@ -548,24 +548,24 @@ public class TradeMasterPlugin extends Plugin
 		final GameState state = client.getGameState();
 		if (state != GameState.LOGGED_IN && state != GameState.LOGIN_SCREEN)
 		{
-			retryHop(activeSession, operation, "请等待登录完成或返回登录界面后再换线。");
+			retryHop(activeSession, operation, "Wait for login to complete or return to the login screen before hopping.");
 			return false;
 		}
 		final TradeMasterTradeController controller = tradeController;
 		if (controller != null && controller.isBusy())
 		{
-			failHop(activeSession, operation, "请先完成或取消当前交易，再进行换线。");
+			failHop(activeSession, operation, "Complete or cancel the current trade before hopping.");
 			return false;
 		}
 		if (client.getWorld() == world.getId())
 		{
 			if (hopRetries > 0)
 			{
-				finishWorldHop(activeSession, world.getId(), "已切换至世界 " + world.getId() + "。");
+				finishWorldHop(activeSession, world.getId(), "Switched to world " + world.getId() + ".");
 			}
 			else
 			{
-				failHop(activeSession, operation, "当前已在世界 " + world.getId() + "。");
+				failHop(activeSession, operation, "Already on world " + world.getId() + ".");
 			}
 			return false;
 		}
@@ -588,13 +588,13 @@ public class TradeMasterPlugin extends Plugin
 		if (client.getGameState() == GameState.LOGIN_SCREEN)
 		{
 			client.changeWorld(rsWorld);
-			finishWorldHop(activeSession, world.getId(), "已选择世界 " + world.getId() + "。");
+			finishWorldHop(activeSession, world.getId(), "Selected world " + world.getId() + ".");
 			return;
 		}
 		pendingWorld = rsWorld;
 		targetWorldId = world.getId();
 		displaySwitcherAttempts = 0;
-		withDialog(activeSession, window -> window.hopAccepted(world.getId(), "正在切换至世界 " + world.getId() + "…"));
+		withDialog(activeSession, window -> window.hopAccepted(world.getId(), "Switching to world " + world.getId() + "..."));
 	}
 
 	@Subscribe
@@ -608,7 +608,7 @@ public class TradeMasterPlugin extends Plugin
 		{
 			if (++bankCloseWaitTicks > BANK_CLOSE_MAX_WAIT_TICKS)
 			{
-				retryHop(session, hopOperation.get(), "银行界面未完全关闭。");
+				retryHop(session, hopOperation.get(), "The bank interface did not close completely.");
 				return;
 			}
 			if (bankVisible())
@@ -631,7 +631,7 @@ public class TradeMasterPlugin extends Plugin
 		final TradeMasterTradeController controller = tradeController;
 		if (controller != null && controller.isBusy())
 		{
-			failHop(session, hopOperation.get(), "检测到交易界面，已取消换线。");
+			failHop(session, hopOperation.get(), "Trade detected; world hop cancelled.");
 			return;
 		}
 		final Widget buttons = client.getWidget(InterfaceID.Worldswitcher.BUTTONS);
@@ -639,7 +639,7 @@ public class TradeMasterPlugin extends Plugin
 		{
 			if (displaySwitcherAttempts++ >= DISPLAY_SWITCHER_MAX_ATTEMPTS)
 			{
-				retryHop(session, hopOperation.get(), "无法打开换线界面。");
+				retryHop(session, hopOperation.get(), "Unable to open the world switcher.");
 				return;
 			}
 			try
@@ -648,7 +648,7 @@ public class TradeMasterPlugin extends Plugin
 			}
 			catch (RuntimeException ex)
 			{
-				retryHop(session, hopOperation.get(), "打开换线界面失败。");
+				retryHop(session, hopOperation.get(), "Failed to open the world switcher.");
 			}
 			return;
 		}
@@ -661,7 +661,7 @@ public class TradeMasterPlugin extends Plugin
 		}
 		catch (RuntimeException ex)
 		{
-			retryHop(session, hopOperation.get(), "提交换线失败。");
+			retryHop(session, hopOperation.get(), "Failed to submit the world hop.");
 		}
 	}
 
@@ -729,7 +729,7 @@ public class TradeMasterPlugin extends Plugin
 			if (hopRetries >= maxRetries)
 			{
 				failHop(activeSession, operation, hopRetries == 0 ? message
-					: "换线失败，已重试 " + hopRetries + " 次：" + message);
+					: "World hop failed after " + hopRetries + " retries: " + message);
 				return;
 			}
 			resetHopAttempt();
@@ -739,8 +739,8 @@ public class TradeMasterPlugin extends Plugin
 			final int interval = Math.max(1, config.worldHopRetryIntervalSeconds());
 			hopRetryDeadline = nanoTime.getAsLong() + TimeUnit.SECONDS.toNanos(interval);
 			hopRetryPending = true;
-			withDialog(activeSession, window -> window.showProgress(message + " " + interval
-				+ " 秒后重试（" + retry + "/" + maxRetries + "）。"));
+			withDialog(activeSession, window -> window.showProgress(message + " Retrying in " + interval
+				+ " seconds (" + retry + "/" + maxRetries + ")."));
 		});
 	}
 
@@ -783,7 +783,7 @@ public class TradeMasterPlugin extends Plugin
 			log.warn("Unable to stop Trade Master", ex);
 			if (dialog != null)
 			{
-				dialog.showError("无法停止插件，请在插件列表中关闭。");
+				dialog.showError("Unable to stop the plugin. Disable it from the plugin list.");
 			}
 		}
 	}

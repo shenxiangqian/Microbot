@@ -14,12 +14,18 @@ import java.util.concurrent.atomic.AtomicLong;
 import javax.inject.Inject;
 import javax.swing.JOptionPane;
 import javax.swing.SwingUtilities;
+import net.runelite.api.GameState;
+import net.runelite.api.InventoryID;
+import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.WidgetLoaded;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.RuneScapeProfileChanged;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
@@ -27,7 +33,7 @@ import net.runelite.client.ui.ClientUI;
 import net.runelite.client.ui.overlay.OverlayManager;
 
 @PluginDescriptor(
-	name = "银行高价值物品高亮 (Bank Value Highlighter)",
+	name = "Bank Value Highlighter",
 	description = "高亮银行及可选银行侧背包中的高价值物品堆，显示总价值，并支持物品过滤",
 	tags = {"bank", "value", "highlight", "银行", "价值", "高亮"},
 	enabledByDefault = true
@@ -38,6 +44,10 @@ public class BankValueHighlighterPlugin extends Plugin
 	private OverlayManager overlayManager;
 	@Inject
 	private BankValueHighlighterOverlay overlay;
+	@Inject
+	private BankValueHighlighterTotalOverlay totalOverlay;
+	@Inject
+	private BankValueHighlighterBankValue bankValue;
 	@Inject
 	private ConfigManager configManager;
 	@Inject
@@ -77,15 +87,32 @@ public class BankValueHighlighterPlugin extends Plugin
 		running = true;
 		BankValueHighlighterConfigMigration.migrate(configManager);
 		overlayManager.add(overlay);
+		overlayManager.add(totalOverlay);
+		clientThread.invoke(() ->
+		{
+			if (isActive(activeSession))
+			{
+				bankValue.reset();
+			}
+		});
 		refreshFilter(activeSession);
+		refreshBankValue(activeSession);
 	}
 
 	@Override
 	protected void shutDown()
 	{
 		running = false;
-		++session;
+		final long inactiveSession = ++session;
 		overlayManager.remove(overlay);
+		overlayManager.remove(totalOverlay);
+		clientThread.invoke(() ->
+		{
+			if (!running && session == inactiveSession)
+			{
+				bankValue.reset();
+			}
+		});
 		SwingUtilities.invokeLater(() ->
 		{
 			if (dialog != null)
@@ -117,7 +144,8 @@ public class BankValueHighlighterPlugin extends Plugin
 				writeSharedConfig(activeSession, snapshotConfig());
 			}
 		}
-		if (BankValueHighlighterConfig.FILTERED_ITEMS_KEY.equals(event.getKey()))
+		if (BankValueHighlighterConfig.FILTERED_ITEMS_KEY.equals(event.getKey())
+			|| BankValueHighlighterConfig.MINIMUM_STACK_VALUE_KEY.equals(event.getKey()))
 		{
 			refreshFilter(activeSession);
 		}
@@ -137,7 +165,57 @@ public class BankValueHighlighterPlugin extends Plugin
 		if (running && event.getGroupId() == InterfaceID.BANKMAIN)
 		{
 			syncSharedConfig(session);
+			refreshBankValue(session);
 		}
+	}
+
+	@Subscribe
+	public void onGameTick(GameTick event)
+	{
+		if (running)
+		{
+			bankValue.refresh();
+		}
+	}
+
+	@Subscribe
+	public void onItemContainerChanged(ItemContainerChanged event)
+	{
+		if (running && event.getContainerId() == InventoryID.BANK.getId())
+		{
+			bankValue.refresh(event.getItemContainer());
+		}
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		if (running && (event.getGameState() == GameState.LOGIN_SCREEN
+			|| event.getGameState() == GameState.LOGIN_SCREEN_AUTHENTICATOR
+			|| event.getGameState() == GameState.STARTING))
+		{
+			bankValue.reset();
+		}
+	}
+
+	@Subscribe
+	public void onRuneScapeProfileChanged(RuneScapeProfileChanged event)
+	{
+		if (running)
+		{
+			bankValue.reset();
+		}
+	}
+
+	private void refreshBankValue(long activeSession)
+	{
+		clientThread.invokeLater(() ->
+		{
+			if (isActive(activeSession))
+			{
+				bankValue.refresh();
+			}
+		});
 	}
 
 	private boolean isActive(long activeSession)
@@ -207,6 +285,8 @@ public class BankValueHighlighterPlugin extends Plugin
 			setConfigurationIfChanged(BankValueHighlighterConfig.FILTERED_ITEMS_KEY,
 				config.filteredItems(), shared.getFilteredItems());
 			itemFilter.update(shared.getFilteredItems());
+			bankValue.recalculate();
+			bankValue.refresh();
 		}
 		finally
 		{
@@ -229,6 +309,7 @@ public class BankValueHighlighterPlugin extends Plugin
 			if (isActive(activeSession))
 			{
 				itemFilter.update(config.filteredItems());
+				bankValue.recalculate();
 			}
 		});
 	}
@@ -365,6 +446,7 @@ public class BankValueHighlighterPlugin extends Plugin
 	private void saveFilteredItems(String value)
 	{
 		itemFilter.update(value);
+		bankValue.recalculate();
 		configManager.setConfiguration(BankValueHighlighterConfig.GROUP,
 			BankValueHighlighterConfig.FILTERED_ITEMS_KEY, value);
 	}

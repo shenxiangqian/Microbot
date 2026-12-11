@@ -43,19 +43,19 @@ class TradeMasterDialog extends JDialog
 	private final JTextField worldField = new JTextField(7);
 	private final IntConsumer onThresholdChanged;
 	private final Consumer<Boolean> onAutoTradeChanged;
-	private final JButton hopButton = new JButton("换线");
+	private final JButton hopButton = new JButton("Hop");
 	private final JTextField thresholdField = new JTextField(10);
-	private final JCheckBox autoTradeBox = new JCheckBox("自动交易");
-	private final JLabel tradeStatusLabel = new JLabel("自动交易：关闭");
-	private final JLabel bankValueLabel = new JLabel("银行总价值：--", SwingConstants.LEFT);
-	private final JLabel statusLabel = new JLabel("输入世界编号后回车或点击换线。", SwingConstants.LEFT);
+	private final JCheckBox autoTradeBox = new JCheckBox("Auto trade");
+	private final JLabel tradeStatusLabel = new JLabel("Auto trade: Off");
+	private final JLabel bankValueLabel = new JLabel("Bank value: --", SwingConstants.LEFT);
+	private final JLabel statusLabel = new JLabel("Enter a world number, then press Enter or click Hop.", SwingConstants.LEFT);
 	private boolean submissionEnabled = true;
 	private boolean tradeBusy;
 
 	TradeMasterDialog(Window owner, int threshold, IntConsumer onSubmit,
 		IntConsumer onThresholdChanged, Consumer<Boolean> onAutoTradeChanged, Runnable onClose)
 	{
-		super((Window) null, "自动交易大师 · Trade Master", Dialog.ModalityType.MODELESS);
+		super((Window) null, "Trade Master", Dialog.ModalityType.MODELESS);
 		this.owner = owner;
 		this.onSubmit = onSubmit;
 		this.onClose = onClose;
@@ -84,7 +84,7 @@ class TradeMasterDialog extends JDialog
 		final JPanel content = new JPanel(new BorderLayout(8, 8));
 		content.setBorder(new EmptyBorder(10, 10, 10, 10));
 
-		final JLabel worldLabel = new JLabel("世界：");
+		final JLabel worldLabel = new JLabel("World:");
 		final JPanel inputRow = new JPanel(new BorderLayout(6, 0));
 		inputRow.add(worldLabel, BorderLayout.WEST);
 		inputRow.add(worldField, BorderLayout.CENTER);
@@ -94,9 +94,9 @@ class TradeMasterDialog extends JDialog
 		statusLabel.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
 		statusLabel.setPreferredSize(new Dimension(360, statusLabel.getPreferredSize().height));
 
-		final JButton applyThreshold = new JButton("应用");
+		final JButton applyThreshold = new JButton("Apply");
 		final JPanel thresholdRow = new JPanel(new BorderLayout(6, 0));
-		thresholdRow.add(new JLabel("银行价值阈值（GP）："), BorderLayout.WEST);
+		thresholdRow.add(new JLabel("Bank value threshold (GP):"), BorderLayout.WEST);
 		thresholdRow.add(thresholdField, BorderLayout.CENTER);
 		thresholdRow.add(applyThreshold, BorderLayout.EAST);
 		final JPanel tradeRow = new JPanel(new BorderLayout(6, 0));
@@ -132,12 +132,12 @@ class TradeMasterDialog extends JDialog
 				throw new NumberFormatException();
 			}
 			onThresholdChanged.accept(threshold);
-			thresholdField.setToolTipText("已保存：" + threshold + " GP");
+			thresholdField.setToolTipText("Saved: " + threshold + " GP");
 		}
 		catch (NumberFormatException ex)
 		{
-			JOptionPane.showMessageDialog(this, "请输入 0 到 2147483647 之间的整数。",
-				"银行价值阈值", JOptionPane.ERROR_MESSAGE);
+			JOptionPane.showMessageDialog(this, "Enter an integer from 0 to 2147483647.",
+				"Bank Value Threshold", JOptionPane.ERROR_MESSAGE);
 			thresholdField.requestFocusInWindow();
 			thresholdField.selectAll();
 		}
@@ -182,13 +182,13 @@ class TradeMasterDialog extends JDialog
 		}
 		catch (NumberFormatException ex)
 		{
-			showError("请输入有效的世界编号。");
+			showError("Enter a valid world number.");
 			worldField.selectAll();
 			return;
 		}
 
 		setSubmissionEnabled(false);
-		setStatus("正在查询世界 " + worldId + "…", false);
+		setStatus("Looking up world " + worldId + "...", false);
 		onSubmit.accept(worldId);
 	}
 
@@ -197,8 +197,8 @@ class TradeMasterDialog extends JDialog
 		final String typeText = String.join(", ", specialTypes);
 		final int result = JOptionPane.showConfirmDialog(
 			this,
-			"世界 " + worldId + " 属于特殊世界（" + typeText + "）。\n是否继续？",
-			"确认切换特殊世界",
+			"World " + worldId + " is a special world (" + typeText + ").\nContinue?",
+			"Confirm Special World Hop",
 			JOptionPane.YES_NO_OPTION,
 			JOptionPane.WARNING_MESSAGE);
 		return result == JOptionPane.YES_OPTION;
@@ -222,7 +222,7 @@ class TradeMasterDialog extends JDialog
 	void cancelSubmission()
 	{
 		setSubmissionEnabled(true);
-		setStatus("已取消换线。", false);
+		setStatus("World hop cancelled.", false);
 		worldField.requestFocusInWindow();
 		worldField.selectAll();
 	}
@@ -245,13 +245,13 @@ class TradeMasterDialog extends JDialog
 		final String formattedTotal = QuantityFormatter.quantityToStackSize(totalValue);
 		final String formattedThreshold = QuantityFormatter.quantityToStackSize(threshold);
 		bankValueLabel.setText(
-			"银行 ≥ " + formattedThreshold + "：" + formattedTotal + " GP（" + qualifyingStacks + " 堆）");
-		bankValueLabel.setToolTipText("总价值：" + totalValue + " GP；阈值：" + threshold + " GP");
+			"Bank >= " + formattedThreshold + ": " + formattedTotal + " GP (" + qualifyingStacks + " stacks)");
+		bankValueLabel.setToolTipText("Total value: " + totalValue + " GP; threshold: " + threshold + " GP");
 	}
 
 	void showBankValueUnavailable()
 	{
-		bankValueLabel.setText("银行总价值：请打开银行以统计");
+		bankValueLabel.setText("Bank value: Open the bank to calculate");
 		bankValueLabel.setToolTipText(null);
 	}
 

@@ -76,4 +76,26 @@ public interface BankValueHighlighterConfig extends Config
 	{
 		return new ConfigButton();
 	}
+
+	@ConfigItem(
+		keyName = "showBankValuePanel",
+		name = "显示银行总金额",
+		description = "在聊天输入框上显示符合高亮条件的银行物品总金额；可使用 RuneLite 面板拖动快捷键调整位置",
+		position = 5
+	)
+	default boolean showBankValuePanel()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "keepBankValuePanelVisible",
+		name = "银行关闭后继续显示",
+		description = "关闭银行后继续显示最近一次统计的总金额",
+		position = 6
+	)
+	default boolean keepBankValuePanelVisible()
+	{
+		return true;
+	}
 }

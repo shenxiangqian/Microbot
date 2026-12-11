@@ -181,7 +181,7 @@ public class TradeMasterTradeControllerTest
 			}
 		}
 		verifyAccept(InterfaceID.Trademain.ACCEPT, 3);
-		assertTrue(controller.status(false).contains("请手动处理"));
+		assertTrue(controller.status(false).contains("handle manually"));
 	}
 
 	@Test

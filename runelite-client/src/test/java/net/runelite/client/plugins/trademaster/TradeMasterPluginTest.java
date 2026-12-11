@@ -256,8 +256,8 @@ public class TradeMasterPluginTest
 		plugin.onGameTick(new GameTick());
 		verify(client, times(4)).hopToWorld(target);
 		SwingUtilities.invokeAndWait(() -> { });
-		verify(dialog).showProgress("提交换线失败。 2 秒后重试（1/3）。");
-		verify(dialog).showError("换线失败，已重试 3 次：提交换线失败。");
+		verify(dialog).showProgress("Failed to submit the world hop. Retrying in 2 seconds (1/3).");
+		verify(dialog).showError("World hop failed after 3 retries: Failed to submit the world hop.");
 	}
 
 	@Test
@@ -329,7 +329,7 @@ public class TradeMasterPluginTest
 		plugin.onClientTick(new ClientTick());
 		verify(client, times(1)).createWorld();
 		SwingUtilities.invokeAndWait(() -> { });
-		verify(dialog).hopFinished("已切换至世界 302。");
+		verify(dialog).hopFinished("Switched to world 302.");
 	}
 
 	@Test

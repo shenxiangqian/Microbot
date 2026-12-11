@@ -10,7 +10,11 @@ import net.runelite.api.Menu;
 import net.runelite.api.MenuAction;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.events.PostMenuSort;
+import net.runelite.api.events.WidgetLoaded;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.widgets.ComponentID;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.ProfileChanged;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -42,6 +46,9 @@ public class OfferAllFirstPluginTest
 	@Mock
 	private OfferAllFirstConfig config;
 
+	@Mock
+	private OfferAllFirstConfigSync configSync;
+
 	private OfferAllFirstPlugin plugin;
 
 	@Before
@@ -50,10 +57,56 @@ public class OfferAllFirstPluginTest
 		plugin = new OfferAllFirstPlugin();
 		setField("client", client);
 		setField("config", config);
+		setField("configSync", configSync);
 
 		when(client.isMenuOpen()).thenReturn(false);
 		when(client.getMenu()).thenReturn(menu);
 		when(config.onlyInTrade()).thenReturn(false);
+	}
+
+	@Test
+	public void bankAndTradeScreensRequestSharedConfiguration()
+	{
+		WidgetLoaded event = new WidgetLoaded();
+		event.setGroupId(InterfaceID.BANKMAIN);
+		plugin.onWidgetLoaded(event);
+		event.setGroupId(InterfaceID.TRADEMAIN);
+		plugin.onWidgetLoaded(event);
+		event.setGroupId(InterfaceID.TRADECONFIRM);
+		plugin.onWidgetLoaded(event);
+		event.setGroupId(-1);
+		plugin.onWidgetLoaded(event);
+
+		verify(configSync, times(3)).requestSync();
+	}
+
+	@Test
+	public void forwardsSettingAndProfileChangesToSyncService()
+	{
+		ConfigChanged changed = new ConfigChanged();
+		changed.setGroup(OfferAllFirstConfig.GROUP);
+		changed.setKey(OfferAllFirstConfig.CUSTOM_DEPOSIT_AMOUNTS_KEY);
+		changed.setNewValue("150000,500000");
+		plugin.onConfigChanged(changed);
+		plugin.onProfileChanged(new ProfileChanged());
+
+		verify(configSync).onConfigChanged(changed);
+		verify(configSync).onProfileChanged();
+	}
+
+	@Test
+	public void lifecycleStartsAndStopsConfigurationSync()
+	{
+		try
+		{
+			plugin.startUp();
+			verify(configSync).start();
+		}
+		finally
+		{
+			plugin.shutDown();
+		}
+		verify(configSync).stop();
 	}
 
 	@Test

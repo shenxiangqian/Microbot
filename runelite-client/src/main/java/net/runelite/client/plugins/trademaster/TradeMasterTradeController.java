@@ -161,26 +161,26 @@ final class TradeMasterTradeController
 	{
 		if (!enabled)
 		{
-			return "自动交易：关闭";
+			return "Auto trade: Off";
 		}
 		if (externalBusy)
 		{
-			return "自动交易：存仓/换线中，已暂停";
+			return "Auto trade: Paused during banking/world hop";
 		}
 		if (requestPending)
 		{
-			return "自动交易：等待交易界面";
+			return "Auto trade: Waiting for trade screen";
 		}
 		if (screen == Screen.NONE)
 		{
-			return "自动交易：等待请求";
+			return "Auto trade: Waiting for request";
 		}
 		if (acceptAttempts >= MAX_ACCEPT_ATTEMPTS && !selfAccepted(screen))
 		{
-			return "自动交易：确认未响应，请手动处理";
+			return "Auto trade: Accept did not respond; handle manually";
 		}
-		return "自动交易：第 " + (screen == Screen.OFFER ? "1" : "2") + " 页，"
-			+ (selfAccepted(screen) ? "已确认，等待对方" : "等待对方确认");
+		return "Auto trade: Page " + (screen == Screen.OFFER ? "1" : "2") + ", "
+			+ (selfAccepted(screen) ? "accepted; waiting for other player" : "waiting for other player to accept");
 	}
 
 	private Screen currentScreen()

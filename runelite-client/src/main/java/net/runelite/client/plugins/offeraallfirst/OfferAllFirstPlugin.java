@@ -42,12 +42,15 @@ import net.runelite.api.Menu;
 import net.runelite.api.MenuAction;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.events.PostMenuSort;
+import net.runelite.api.events.WidgetLoaded;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.ProfileChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.microbot.Microbot;
@@ -86,6 +89,9 @@ public class OfferAllFirstPlugin extends Plugin
 	@Inject
 	private OfferAllFirstConfig config;
 
+	@Inject
+	private OfferAllFirstConfigSync configSync;
+
 	@Provides
 	OfferAllFirstConfig provideConfig(ConfigManager configManager)
 	{
@@ -103,11 +109,13 @@ public class OfferAllFirstPlugin extends Plugin
 				.setNameFormat("offer-all-first-deposit-%d")
 				.build());
 		}
+		configSync.start();
 	}
 
 	@Override
 	protected void shutDown()
 	{
+		configSync.stop();
 		ExecutorService executor = depositExecutor;
 		depositExecutor = null;
 		depositInProgress.set(false);
@@ -115,6 +123,29 @@ public class OfferAllFirstPlugin extends Plugin
 		if (executor != null)
 		{
 			executor.shutdownNow();
+		}
+	}
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		configSync.onConfigChanged(event);
+	}
+
+	@Subscribe
+	public void onProfileChanged(ProfileChanged event)
+	{
+		configSync.onProfileChanged();
+	}
+
+	@Subscribe
+	public void onWidgetLoaded(WidgetLoaded event)
+	{
+		final int group = event.getGroupId();
+		if (group == InterfaceID.BANKMAIN || group == InterfaceID.TRADEMAIN
+			|| group == InterfaceID.TRADECONFIRM)
+		{
+			configSync.requestSync();
 		}
 	}
 
