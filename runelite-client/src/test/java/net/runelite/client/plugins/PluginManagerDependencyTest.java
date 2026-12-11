@@ -28,7 +28,7 @@ public class PluginManagerDependencyTest {
         previousDebugInjector = RuneLiteDebug.getInjector();
         RuneLite.setInjector(Guice.createInjector());
         RuneLiteDebug.setInjector(null);
-        manager = new PluginManager(false, null, null, null, null, new PluginModuleFactory());
+        manager = new PluginManager(false, false, null, null, null, null, new PluginModuleFactory());
         InventoryDependency.constructions = 0;
         ServiceDependency.constructions = 0;
     }

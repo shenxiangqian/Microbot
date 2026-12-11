@@ -16,9 +16,10 @@ import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.plugins.microbot.util.Global;
+import net.runelite.client.plugins.microbot.agentserver.handler.ScriptHeartbeatRegistry;
 import net.runelite.client.plugins.microbot.util.input.InputArbiter;
 import net.runelite.client.plugins.microbot.util.input.InputLoop;
-import org.mockito.ArgumentCaptor;
+import net.runelite.client.plugins.microbot.util.player.Rs2Player;
 import org.mockito.MockedStatic;
 import org.slf4j.event.Level;
 import org.junit.After;
@@ -34,7 +35,13 @@ public class ScriptPauseControllerTest
 	{
 		void startLoop()
 		{
-			scheduledFuture = scheduledExecutorService.scheduleWithFixedDelay(() -> { }, 1, 1, TimeUnit.DAYS);
+			mainScheduledFuture = scheduledFuture = scheduledExecutorService.scheduleWithFixedDelay(() -> { }, 1, 1, TimeUnit.DAYS);
+		}
+
+		@Override
+		protected boolean runsWhileLoggedOut()
+		{
+			return true;
 		}
 	}
 
@@ -54,11 +61,13 @@ public class ScriptPauseControllerTest
 	private ScriptScheduledExecutor executor;
 	private Client client;
 	private Object previousClient;
+	private String previousStatus;
 
 	@Before
 	public void setUp() throws Exception
 	{
 		ScriptPauseController.setPaused(false).get(2, TimeUnit.SECONDS);
+		previousStatus = Microbot.status;
 		client = mock(Client.class);
 		Field field = Microbot.class.getDeclaredField("client");
 		field.setAccessible(true);
@@ -73,6 +82,7 @@ public class ScriptPauseControllerTest
 	{
 		executor.shutdownNow();
 		ScriptPauseController.setPaused(false).get(2, TimeUnit.SECONDS);
+		Microbot.status = previousStatus;
 		assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS));
 		Field field = Microbot.class.getDeclaredField("client");
 		field.setAccessible(true);
@@ -256,7 +266,7 @@ public class ScriptPauseControllerTest
 	}
 
 	@Test
-	public void scriptStartedWhilePausedLogsOnceForThatStart() throws Exception
+	public void scriptStartedWhilePausedKeepsItsLoopAndReportsPausedWithoutLogging() throws Exception
 	{
 		PauseAwareTestScript script = new PauseAwareTestScript();
 		ScriptPauseController.setPaused(true).get(2, TimeUnit.SECONDS);
@@ -266,7 +276,11 @@ public class ScriptPauseControllerTest
 			script.startLoop();
 			assertFalse(script.run());
 			assertFalse(script.run());
-			microbot.verify(() -> Microbot.log("Pause Aware Test is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.", Level.WARN), times(1));
+			assertTrue(script.isRunning());
+			assertFalse(script.mainScheduledFuture.isDone());
+			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
+			microbot.verify(() -> Microbot.log(anyString(), any(Level.class)), never());
+			microbot.verify(Microbot::isLoggedIn, never());
 		}
 		finally
 		{
@@ -276,18 +290,19 @@ public class ScriptPauseControllerTest
 	}
 
 	@Test
-	public void scriptRestartedDuringSamePauseAnnouncesAgain() throws Exception
+	public void scriptRestartedDuringSamePauseStaysQuietAndResumesItsGuard() throws Exception
 	{
-		String message = "Pause Aware Test is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.";
 		String previousStatus = Microbot.status;
 		PauseAwareTestScript script = new PauseAwareTestScript();
 		ScriptPauseController.setPaused(true).get(2, TimeUnit.SECONDS);
-		try (MockedStatic<Microbot> microbot = mockStatic(Microbot.class, CALLS_REAL_METHODS))
+		try (MockedStatic<Microbot> microbot = mockStatic(Microbot.class, CALLS_REAL_METHODS);
+			 MockedStatic<Rs2Player> player = mockStatic(Rs2Player.class))
 		{
 			microbot.when(Microbot::getEventBus).thenReturn(null);
+			microbot.when(Microbot::isLoggedIn).thenReturn(false);
 			script.startLoop();
 			assertFalse(script.run());
-			microbot.verify(() -> Microbot.log(message, Level.WARN), times(1));
+			assertTrue(script.isRunning());
 			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
 
 			script.shutdown();
@@ -295,11 +310,13 @@ public class ScriptPauseControllerTest
 			script.startLoop();
 			assertFalse(script.run());
 			assertFalse(script.run());
-			microbot.verify(() -> Microbot.log(message, Level.WARN), times(2));
+			assertTrue(script.isRunning());
+			microbot.verify(() -> Microbot.log(anyString(), any(Level.class)), never());
 			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
 
 			ScriptPauseController.setPaused(false).get(2, TimeUnit.SECONDS);
 			assertEquals("IDLE", Microbot.status);
+			assertTrue("a script which supports logged-out work resumes after manual pause", script.run());
 		}
 		finally
 		{
@@ -310,9 +327,8 @@ public class ScriptPauseControllerTest
 	}
 
 	@Test
-	public void scriptStartedWhilePausedShowsWaitInGameChat() throws Exception
+	public void scriptStartedWhilePausedDoesNotQueueChatOrReadGameState() throws Exception
 	{
-		String message = "Pause Aware Test is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.";
 		String previousStatus = Microbot.status;
 		PauseAwareTestScript script = new PauseAwareTestScript();
 		ClientThread clientThread = mock(ClientThread.class);
@@ -322,14 +338,17 @@ public class ScriptPauseControllerTest
 			microbot.when(Microbot::getEventBus).thenReturn(null);
 			microbot.when(Microbot::getClientThread).thenReturn(clientThread);
 			microbot.when(Microbot::isLoggedIn).thenReturn(true);
+			microbot.clearInvocations();
+			clearInvocations(client, clientThread);
 			script.startLoop();
 			assertFalse(script.run());
 			assertFalse(script.run());
 
-			ArgumentCaptor<Runnable> notice = ArgumentCaptor.forClass(Runnable.class);
-			verify(clientThread, times(1)).invokeLater(notice.capture());
-			notice.getValue().run();
-			verify(client, times(1)).addChatMessage(ChatMessageType.GAMEMESSAGE, "", message, "");
+			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
+			assertTrue(script.isRunning());
+			verifyNoInteractions(clientThread);
+			verify(client, never()).addChatMessage(any(ChatMessageType.class), anyString(), anyString(), anyString());
+			microbot.verify(Microbot::isLoggedIn, never());
 		}
 		finally
 		{
@@ -340,7 +359,7 @@ public class ScriptPauseControllerTest
 	}
 
 	@Test
-	public void scriptWaitMessageUsesOwningPluginDescriptorName() throws Exception
+	public void ownedScriptPausesBeforeLookingUpPluginOrGameState() throws Exception
 	{
 		PauseAwareTestPlugin plugin = new PauseAwareTestPlugin();
 		PluginManager pluginManager = mock(PluginManager.class);
@@ -352,7 +371,11 @@ public class ScriptPauseControllerTest
 			microbot.when(Microbot::getPluginManager).thenReturn(pluginManager);
 			plugin.script.startLoop();
 			assertFalse(plugin.script.run());
-			microbot.verify(() -> Microbot.log("Pause Test Plugin is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.", Level.WARN), times(1));
+			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
+			assertTrue(plugin.script.isRunning());
+			microbot.verify(Microbot::getPluginManager, never());
+			microbot.verify(Microbot::isLoggedIn, never());
+			microbot.verify(() -> Microbot.log(anyString(), any(Level.class)), never());
 		}
 		finally
 		{
@@ -362,7 +385,7 @@ public class ScriptPauseControllerTest
 	}
 
 	@Test
-	public void pluginWithSeveralScriptsAnnouncesWaitOncePerPause() throws Exception
+	public void pluginWithSeveralScriptsRemainsPausedAcrossPauseCyclesWithoutLogging() throws Exception
 	{
 		MultiScriptTestPlugin plugin = new MultiScriptTestPlugin();
 		PluginManager pluginManager = mock(PluginManager.class);
@@ -373,18 +396,27 @@ public class ScriptPauseControllerTest
 			microbot.when(Microbot::getEventBus).thenReturn(null);
 			microbot.when(Microbot::getPluginManager).thenReturn(pluginManager);
 
+			plugin.first.startLoop();
+			plugin.second.startLoop();
 			assertFalse(plugin.first.run());
 			assertFalse(plugin.second.run());
-			microbot.verify(() -> Microbot.log("Multi Script Plugin is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.", Level.WARN), times(1));
+			assertTrue(plugin.first.isRunning());
+			assertTrue(plugin.second.isRunning());
+			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
 
 			ScriptPauseController.setPaused(false).get(2, TimeUnit.SECONDS);
 			plugin.first.shutdown();
 			plugin.second.shutdown();
 			ScriptPauseController.setPaused(true).get(2, TimeUnit.SECONDS);
 
+			plugin.first.startLoop();
+			plugin.second.startLoop();
 			assertFalse(plugin.first.run());
 			assertFalse(plugin.second.run());
-			microbot.verify(() -> Microbot.log("Multi Script Plugin is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.", Level.WARN), times(2));
+			assertTrue(plugin.first.isRunning());
+			assertTrue(plugin.second.isRunning());
+			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
+			microbot.verify(() -> Microbot.log(anyString(), any(Level.class)), never());
 		}
 		finally
 		{
@@ -396,16 +428,34 @@ public class ScriptPauseControllerTest
 	}
 
 	@Test
-	public void anonymousScriptWaitMessageUsesGenericName() throws Exception
+	public void registryUnloadPreventsFurtherGameReadsAndHeartbeat() throws Exception
+	{
+		PauseAwareTestScript script = new PauseAwareTestScript();
+		assertTrue(script.disposeForClassLoaderUnload(1000));
+		try (MockedStatic<Microbot> microbot = mockStatic(Microbot.class))
+		{
+			assertFalse(script.run());
+			assertFalse(script.isRunning());
+			assertNull(ScriptHeartbeatRegistry.getHealth(script.getClass().getName()));
+			microbot.verifyNoInteractions();
+		}
+	}
+
+	@Test
+	public void anonymousScriptPausesWithoutLookingUpADisplayNameOrLogging() throws Exception
 	{
 		Script script = new Script() { };
 		ScriptPauseController.setPaused(true).get(2, TimeUnit.SECONDS);
 		try (MockedStatic<Microbot> microbot = mockStatic(Microbot.class, CALLS_REAL_METHODS))
 		{
 			microbot.when(Microbot::getEventBus).thenReturn(null);
-			script.scheduledExecutorService.scheduleWithFixedDelay(() -> { }, 1, 1, TimeUnit.DAYS);
+			script.mainScheduledFuture = script.scheduledExecutorService.scheduleWithFixedDelay(() -> { }, 1, 1, TimeUnit.DAYS);
 			assertFalse(script.run());
-			microbot.verify(() -> Microbot.log("A script is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.", Level.WARN), times(1));
+			assertTrue(script.isRunning());
+			assertEquals(ScriptPauseController.PAUSED_STATUS, Microbot.status);
+			microbot.verify(Microbot::getPluginManager, never());
+			microbot.verify(Microbot::isLoggedIn, never());
+			microbot.verify(() -> Microbot.log(anyString(), any(Level.class)), never());
 		}
 		finally
 		{

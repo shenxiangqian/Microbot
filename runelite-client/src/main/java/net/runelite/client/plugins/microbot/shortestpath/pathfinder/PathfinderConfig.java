@@ -220,17 +220,17 @@ public class PathfinderConfig {
                 || type == TransportType.TELEPORTATION_SPELL);
     }
 
-    private Set<Integer> refreshAvailableItemIds;
-    private Set<Integer> refreshBankItemIds;
-    private Map<Integer, Integer> refreshAvailableItemQuantities;
-    private Map<Integer, Integer> refreshAvailableRuneQuantities;
-    private int[] refreshBoostedLevels;
-    private Map<String, int[]> refreshCurrencyCache;
+    private volatile Set<Integer> refreshAvailableItemIds;
+    private volatile Set<Integer> refreshBankItemIds;
+    private volatile Map<Integer, Integer> refreshAvailableItemQuantities;
+    private volatile Map<Integer, Integer> refreshAvailableRuneQuantities;
+    private volatile int[] refreshBoostedLevels;
+    private volatile Map<String, int[]> refreshCurrencyCache;
     // Varplayer values snapshot for the current refreshTransports pass. Without it, every varp
     // condition on every transport paid a full cross-thread hop (getLiveVarplayerValue), and the
     // global state cache never retains zero-valued varps — ~115 varp-gated rows accounted for
     // ~2.3s of the 2.8s refilter. Captured in the same client-thread block as boosted levels.
-    private Map<Integer, Integer> refreshVarplayerValues;
+    private volatile Map<Integer, Integer> refreshVarplayerValues;
     private static final Skill[] SKILLS = Skill.values();
     private final ReentrantLock refreshLock = new ReentrantLock();
 
@@ -251,6 +251,7 @@ public class PathfinderConfig {
      * run, which makes the fingerprint fall back to hashing everything.
      */
     private volatile Set<Integer> transportRelevantItemIds = null;
+    private volatile boolean transportRelevantItemIdsInitialized;
 
     /**
      * The item ids usability depends on that are NOT declared on any transport row: the fairy-ring
@@ -529,10 +530,17 @@ public class PathfinderConfig {
 
         long entryTime = System.currentTimeMillis() - entryStart;
 
+        Map<WorldPoint, Set<Transport>> bootstrapMergedList = null;
+        if (!transportRelevantItemIdsInitialized) {
+            bootstrapMergedList = createMergedList();
+            transportRelevantItemIds = collectTransportRelevantItemState(bootstrapMergedList);
+            transportRelevantItemIdsInitialized = true;
+        }
+
         long keyStart = System.currentTimeMillis();
         final Rs2LeaguesTransport.LeaguesContext leaguesCtx = Rs2LeaguesTransport.leaguesContext();
         lastKeyLeaguesMs = System.currentTimeMillis() - keyStart;
-        final int refreshCacheKeyHash = computeTransportRefreshCacheKeyHash(target, leaguesCtx, inCombat);
+        int refreshCacheKeyHash = computeTransportRefreshCacheKeyHash(target, leaguesCtx, inCombat);
         long keyTime = System.currentTimeMillis() - keyStart;
 
         TransportRefreshSnapshot snap = transportRefreshSnapshots.get(refreshCacheKeyHash);
@@ -606,30 +614,32 @@ public class PathfinderConfig {
         usableTeleports.clear();
 
         long mergeStart = System.currentTimeMillis();
-        Map<WorldPoint, Set<Transport>> mergedList = createMergedList();
+        Map<WorldPoint, Set<Transport>> mergedList = bootstrapMergedList != null
+                ? bootstrapMergedList : createMergedList();
         long mergeTime = System.currentTimeMillis() - mergeStart;
 
         long cacheStart = System.currentTimeMillis();
-        refreshAvailableItemIds = new HashSet<>();
-        refreshBankItemIds = new HashSet<>();
-        refreshAvailableItemQuantities = new HashMap<>();
-        refreshCurrencyCache = new HashMap<>();
-        Rs2Inventory.items().forEach(item -> refreshAvailableItemIds.add(item.getId()));
-        Rs2Equipment.all().forEach(item -> refreshAvailableItemIds.add(item.getId()));
-        Rs2Inventory.items().forEach(item -> refreshAvailableItemQuantities.merge(
-                item.getId(), Math.max(0, item.getQuantity()), Integer::sum));
-        Rs2Equipment.all().forEach(item -> refreshAvailableItemQuantities.merge(
-                item.getId(), Math.max(0, item.getQuantity()), Integer::sum));
+        Set<Integer> availableItemIds = new HashSet<>();
+        Set<Integer> bankItemIds = new HashSet<>();
+        Map<Integer, Integer> availableItemQuantities = new HashMap<>();
+        Rs2Inventory.items().forEach(item -> availableItemIds.add(item.getId()));
+        Rs2Equipment.all().forEach(item -> availableItemIds.add(item.getId()));
+        addItemQuantities(availableItemQuantities, Rs2Inventory.items());
+        addItemQuantities(availableItemQuantities, Rs2Equipment.all());
         if (useBankItems) {
             Rs2Bank.getAll().filter(item -> item.getQuantity() > 0)
-                    .forEach(item -> refreshBankItemIds.add(item.getId()));
-            Rs2Bank.getAll().forEach(item -> refreshAvailableItemQuantities.merge(
-                    item.getId(), Math.max(0, item.getQuantity()), Integer::sum));
+                    .forEach(item -> bankItemIds.add(item.getId()));
+            addItemQuantities(availableItemQuantities, Rs2Bank.getAll());
         }
-        refreshAvailableRuneQuantities = new HashMap<>();
+        Map<Integer, Integer> availableRuneQuantities = new HashMap<>();
         Rs2Magic.getRunes(RuneFilter.builder().includeBank(useBankItems).build())
-                .forEach((rune, quantity) -> refreshAvailableRuneQuantities.put(
+                .forEach((rune, quantity) -> availableRuneQuantities.put(
                         rune.getItemId(), quantity));
+        refreshAvailableItemIds = availableItemIds;
+        refreshBankItemIds = bankItemIds;
+        refreshAvailableItemQuantities = availableItemQuantities;
+        refreshAvailableRuneQuantities = availableRuneQuantities;
+        refreshCurrencyCache = new ConcurrentHashMap<>();
 
         Set<Integer> varbitIds = new HashSet<>();
         List<int[]> varbitConditions = new ArrayList<>();
@@ -639,10 +649,6 @@ public class PathfinderConfig {
         // requirement). Only these may participate in the verification hash — otherwise hitpoints
         // regenerating invalidates the whole transport cache.
         Set<Integer> requiredSkillOrdinals = new HashSet<>();
-        // Item ids / currency names some transport or restriction gates on — everything else is
-        // excluded from the cache key so ordinary inventory churn stops forcing a cold start.
-        Set<Integer> relevantItemIds = new HashSet<>();
-        Set<String> relevantCurrencyNames = new HashSet<>();
         for (Set<Transport> ts : mergedList.values()) {
             for (Transport t : ts) {
                 t.getVarbits().forEach(v -> {
@@ -661,52 +667,19 @@ public class PathfinderConfig {
                         }
                     }
                 }
-                if (t.getItemIdRequirements() != null) {
-                    t.getItemIdRequirements().stream()
-                            .filter(Objects::nonNull)
-                            .forEach(relevantItemIds::addAll);
-                }
-                if (t.getCurrencyAmount() > 0 && t.getCurrencyName() != null && !t.getCurrencyName().isEmpty()) {
-                    relevantCurrencyNames.add(t.getCurrencyName());
-                }
             }
         }
-        // Restrictions gate on items too (hasRequiredItems(Restriction)), from their own list.
-        for (List<Restriction> group : Arrays.asList(resourceRestrictions, customRestrictions)) {
-            if (group == null) {
-                continue;
-            }
-            for (Restriction r : group) {
-                if (r == null || r.getItemIdRequirements() == null) {
-                    continue;
-                }
-                r.getItemIdRequirements().stream()
-                        .filter(Objects::nonNull)
-                        .forEach(relevantItemIds::addAll);
+        if (bootstrapMergedList == null) {
+            Set<Integer> expandedIds = expandTransportRelevantItemState(
+                    transportRelevantItemIds, collectTransportRelevantItemState(mergedList));
+            if (expandedIds != transportRelevantItemIds) {
+                transportRelevantItemIds = expandedIds;
+                // Store this catalog under a key which includes every item gate discovered so far.
+                refreshCacheKeyHash = computeTransportRefreshCacheKeyHash(target, leaguesCtx, inCombat);
             }
         }
-        relevantItemIds.addAll(HARDCODED_USABILITY_ITEM_IDS);
-        addSpellRuneItemIds(relevantItemIds);
-        // Resolve currency to ids HERE, once, rather than comparing item names during fingerprinting —
-        // reading an item's name loads its composition on the client thread. An unresolvable currency
-        // disables the narrowing rather than losing that currency's invalidation.
-        boolean allCurrenciesResolved = true;
-        for (String currency : relevantCurrencyNames) {
-            int id = currencyItemId(currency);
-            if (id > 0) {
-                relevantItemIds.add(id);
-            } else {
-                log.warn("[Walker] transport currency '{}' has no known item id — transport-refresh cache "
-                        + "key falls back to fingerprinting every item", currency);
-                allCurrenciesResolved = false;
-            }
-        }
-        transportRelevantItemIds = allCurrenciesResolved
-                ? Collections.unmodifiableSet(relevantItemIds)
-                : null;
 
         int[] boostedLevels = new int[Transport.REQUIREMENT_LEVEL_COUNT];
-        refreshBoostedLevels = boostedLevels;
         Map<Integer, Integer> varplayerValues = new HashMap<>();
         Microbot.getClientThread().runOnClientThreadOptional(() -> {
             readRequirementLevels(client, boostedLevels);
@@ -720,6 +693,7 @@ public class PathfinderConfig {
             }
             return true;
         });
+        refreshBoostedLevels = boostedLevels;
         refreshVarplayerValues = varplayerValues;
         long cacheTime = System.currentTimeMillis() - cacheStart;
 
@@ -820,7 +794,7 @@ public class PathfinderConfig {
         transportRefreshSnapshots.put(refreshCacheKeyHash, TransportRefreshSnapshot.capture(
                 refreshCacheKeyHash, verificationHash, verificationComponents,
                 sortedSkillOrdinals, sortedVarbitConditions, sortedVarplayerConditions, sortedQuestIds,
-                transports, usableTeleports));
+                transports, usableTeleports, blockedTransportEdgesPacked, learnedBlockedEdgeKeys));
         long captureTime = System.currentTimeMillis() - captureStart;
 
         long similarStart = System.currentTimeMillis();
@@ -873,6 +847,53 @@ public class PathfinderConfig {
         Arrays.stream(Runes.values())
                 .map(Runes::getItemId)
                 .forEach(relevantItemIds::add);
+    }
+
+    private Set<Integer> collectTransportRelevantItemState(Map<WorldPoint, Set<Transport>> mergedList) {
+        Set<Integer> relevantItemIds = new HashSet<>();
+        Set<String> relevantCurrencyNames = new HashSet<>();
+        for (Set<Transport> transportsAtOrigin : mergedList.values()) {
+            for (Transport transport : transportsAtOrigin) {
+                if (transport.getItemIdRequirements() != null) {
+                    transport.getItemIdRequirements().stream()
+                            .filter(Objects::nonNull)
+                            .forEach(relevantItemIds::addAll);
+                }
+                if (transport.getCurrencyAmount() > 0 && transport.getCurrencyName() != null
+                        && !transport.getCurrencyName().isEmpty()) {
+                    relevantCurrencyNames.add(transport.getCurrencyName());
+                }
+            }
+        }
+        for (List<Restriction> group : Arrays.asList(resourceRestrictions, customRestrictions)) {
+            if (group == null) {
+                continue;
+            }
+            for (Restriction restriction : group) {
+                if (restriction != null && restriction.getItemIdRequirements() != null) {
+                    restriction.getItemIdRequirements().stream()
+                            .filter(Objects::nonNull)
+                            .forEach(relevantItemIds::addAll);
+                }
+            }
+        }
+        relevantItemIds.addAll(HARDCODED_USABILITY_ITEM_IDS);
+        addSpellRuneItemIds(relevantItemIds);
+        for (String currency : relevantCurrencyNames) {
+            int itemId = currencyItemId(currency);
+            if (itemId <= 0) {
+                log.warn("[Walker] transport currency '{}' has no known item id — transport-refresh cache "
+                        + "key falls back to fingerprinting every item", currency);
+                return null;
+            }
+            relevantItemIds.add(itemId);
+        }
+        return Collections.unmodifiableSet(relevantItemIds);
+    }
+
+    static void addItemQuantities(Map<Integer, Integer> quantities, Stream<Rs2ItemModel> items) {
+        items.forEach(item -> quantities.merge(
+                item.getId(), Math.max(0, item.getQuantity()), Integer::sum));
     }
 
     public boolean isBlockedTransportEdge(int originPacked, int destinationPacked) {
@@ -1176,6 +1197,7 @@ public class PathfinderConfig {
      */
     public void invalidateTransportRefreshCache() {
         transportRefreshSnapshots.clear();
+        transportRelevantItemIdsInitialized = false;
     }
 
     /**
@@ -1556,6 +1578,7 @@ public class PathfinderConfig {
 
         // If you don't have the required currency & amount for transport
         if (transport.getCurrencyAmount() > 0) {
+            Map<String, int[]> currencySnapshot = refreshCurrencyCache;
             int knownCurrencyQuantity = knownCurrencyQuantity(
                     transport.getCurrencyName(), refreshAvailableItemQuantities);
             if (knownCurrencyQuantity >= 0) {
@@ -1564,8 +1587,8 @@ public class PathfinderConfig {
                 if (knownCurrencyQuantity < transport.getCurrencyAmount()) {
                     return TransportRejection.CURRENCY;
                 }
-            } else if (refreshCurrencyCache != null) {
-                int[] cached = refreshCurrencyCache.computeIfAbsent(transport.getCurrencyName(), name -> {
+            } else if (currencySnapshot != null) {
+                int[] cached = currencySnapshot.computeIfAbsent(transport.getCurrencyName(), name -> {
                     int invCount = Rs2Inventory.itemQuantity(name);
                     int bankCount = canUseBankFor(TransportType.TRANSPORT) ? Rs2Bank.count(name) : 0;
                     return new int[]{invCount, bankCount};
@@ -1648,8 +1671,9 @@ public class PathfinderConfig {
      */
     private boolean hasRequiredLevels(Transport transport) {
         int[] requiredLevels = transport.getSkillLevels();
-        if (refreshBoostedLevels != null) {
-            return meetsRequiredLevels(requiredLevels, refreshBoostedLevels);
+        int[] levelSnapshot = refreshBoostedLevels;
+        if (levelSnapshot != null) {
+            return meetsRequiredLevels(requiredLevels, levelSnapshot);
         }
         return IntStream.range(0, requiredLevels.length)
                 .filter(i -> requiredLevels[i] > 0)
@@ -1924,8 +1948,9 @@ public class PathfinderConfig {
         if (itemId == ItemID.CHRONICLE && !hasChronicleCharges()) {
             return 0;
         }
-        if (refreshAvailableItemQuantities != null) {
-            return refreshAvailableItemQuantities.getOrDefault(itemId, 0);
+        Map<Integer, Integer> itemSnapshot = refreshAvailableItemQuantities;
+        if (itemSnapshot != null) {
+            return itemSnapshot.getOrDefault(itemId, 0);
         }
         int quantity = Rs2Inventory.itemQuantity(itemId);
         Rs2ItemModel equipped = Rs2Equipment.get(itemId);
@@ -1995,6 +2020,9 @@ public class PathfinderConfig {
                 return false;
         }
 
+        if (Microbot.getConfigManager() == null) {
+            return false;
+        }
         String charges = Microbot.getConfigManager()
                 .getRSProfileConfiguration(ItemChargeConfig.GROUP, ItemChargeConfig.KEY_CHRONICLE);
 
@@ -2009,7 +2037,18 @@ public class PathfinderConfig {
         }
 
         // Validate charges
-        return charges != null && Integer.parseInt(charges) > 0;
+        return chronicleChargeState(charges) > 0;
+    }
+
+    static int chronicleChargeState(String charges) {
+        if (charges == null || charges.trim().isEmpty()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(charges.trim()) > 0 ? 1 : 0;
+        } catch (NumberFormatException invalid) {
+            return -1;
+        }
     }
 
     @Deprecated(since = "1.6.2 - Add Restrictions to restrictions.tsv", forRemoval = true)
@@ -2297,6 +2336,13 @@ public class PathfinderConfig {
         int members = (client != null && client.getWorldType().contains(WorldType.MEMBERS)) ? 1 : 0;
         int preferTp = (config != null && config.preferTransportToTarget()) ? 1 : 0;
         int maxSimilar = config != null ? config.maxSimilarTransportDistance() : 0;
+        int chronicleCharges = (Rs2Inventory.hasItem(ItemID.CHRONICLE)
+                || Rs2Equipment.isWearing(ItemID.CHRONICLE)
+                || (canUseBankFor(TransportType.TELEPORTATION_ITEM) && Rs2Bank.hasItem(ItemID.CHRONICLE)))
+                ? chronicleChargeState(Microbot.getConfigManager() == null ? null
+                        : Microbot.getConfigManager().getRSProfileConfiguration(
+                                ItemChargeConfig.GROUP, ItemChargeConfig.KEY_CHRONICLE))
+                : -2;
         return Objects.hash(
                 packTransportRefreshToggleBits(),
                 useTeleportationItems,
@@ -2311,6 +2357,7 @@ public class PathfinderConfig {
                 Microbot.getVarbitValue(VarbitID.LEAGUE_TYPE),
                 leaguesCtx.isActive(),
                 leaguesCtx.getUnlockedRegions().hashCode(),
+                chronicleCharges,
                 usePoh,
                 PohTeleports.isInHouse(),
                 maxSimilar,
@@ -2408,6 +2455,16 @@ public class PathfinderConfig {
         // Null set = not built yet, or a currency we could not resolve: fingerprint everything, which
         // is exactly the old behaviour and never under-invalidates.
         return relevantItemIds == null || relevantItemIds.contains(itemId);
+    }
+
+    static Set<Integer> expandTransportRelevantItemState(Set<Integer> previous, Set<Integer> discovered) {
+        // An unknown currency keeps the safe all-item fingerprint until explicit invalidation.
+        if (previous == null || discovered == null || previous.containsAll(discovered)) {
+            return previous == null || discovered == null ? null : previous;
+        }
+        Set<Integer> expanded = new HashSet<>(previous);
+        expanded.addAll(discovered);
+        return Collections.unmodifiableSet(expanded);
     }
 
     /**
@@ -2695,12 +2752,14 @@ public class PathfinderConfig {
         private final int[] sortedQuestIds;
         private final Map<WorldPoint, Set<Transport>> transportsData;
         private final Set<Transport> usableData;
+        private final Set<Long> blockedEdgesData;
 
         private TransportRefreshSnapshot(int cacheKeyHash, int verificationHash, int[] verificationComponents,
                                          int[] sortedSkillOrdinals,
                                          int[] sortedVarbitConditions, int[] sortedVarplayerConditions,
                                          int[] sortedQuestIds,
-                                         Map<WorldPoint, Set<Transport>> transportsData, Set<Transport> usableData) {
+                                         Map<WorldPoint, Set<Transport>> transportsData, Set<Transport> usableData,
+                                         Set<Long> blockedEdgesData) {
             this.cacheKeyHash = cacheKeyHash;
             this.verificationHash = verificationHash;
             this.sortedSkillOrdinals = sortedSkillOrdinals;
@@ -2710,21 +2769,29 @@ public class PathfinderConfig {
             this.sortedQuestIds = sortedQuestIds;
             this.transportsData = transportsData;
             this.usableData = usableData;
+            this.blockedEdgesData = blockedEdgesData;
         }
 
         static TransportRefreshSnapshot capture(int cacheKeyHash, int verificationHash, int[] verificationComponents,
                                                 int[] sortedSkillOrdinals,
                                                 int[] sortedVarbitConditions, int[] sortedVarplayerConditions,
                                                 int[] sortedQuestIds,
-                                                Map<WorldPoint, Set<Transport>> srcTransports, Set<Transport> srcUsable) {
+                                                Map<WorldPoint, Set<Transport>> srcTransports, Set<Transport> srcUsable,
+                                                Set<Long> srcBlockedEdges, Set<Long> srcLearnedEdges) {
             assert srcTransports != null && srcUsable != null;
             Map<WorldPoint, Set<Transport>> copy = new HashMap<>(srcTransports.size());
             for (Map.Entry<WorldPoint, Set<Transport>> e : srcTransports.entrySet()) {
                 copy.put(e.getKey(), new HashSet<>(e.getValue()));
             }
             Set<Transport> usableCopy = new HashSet<>(srcUsable);
+            // Learned refusals belong to the current session, not to a cached policy. In particular,
+            // unlearning an edge must not let an old snapshot bring it back on the next cache hit.
+            Set<Long> policyBlockedEdges = new HashSet<>(srcBlockedEdges);
+            policyBlockedEdges.removeAll(srcLearnedEdges);
+            policyBlockedEdges.addAll(STATIC_BLOCKED_EDGES_PACKED);
             return new TransportRefreshSnapshot(cacheKeyHash, verificationHash, verificationComponents, sortedSkillOrdinals, sortedVarbitConditions,
-                    sortedVarplayerConditions, sortedQuestIds, copy, usableCopy);
+                    sortedVarplayerConditions, sortedQuestIds, copy, usableCopy,
+                    policyBlockedEdges);
         }
 
         void restoreInto(PathfinderConfig c) {
@@ -2738,6 +2805,9 @@ public class PathfinderConfig {
                 c.transportsPacked.put(WorldPointUtil.packWorldPoint(wp), set);
             }
             c.usableTeleports.addAll(new HashSet<>(usableData));
+            c.blockedTransportEdgesPacked.clear();
+            c.blockedTransportEdgesPacked.addAll(blockedEdgesData);
+            c.blockedTransportEdgesPacked.addAll(c.learnedBlockedEdgeKeys);
         }
     }
 

@@ -7,6 +7,7 @@ import org.junit.Test;
 import java.awt.Canvas;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
+import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.assertEquals;
@@ -35,7 +36,7 @@ public class Rs2KeyboardTest {
 	}
 
 	@Test
-	public void dispatchMarksEventsAsSynthetic() {
+	public void dispatchMarksEventsAsSynthetic() throws Exception {
 		Canvas canvas = new Canvas();
 		AtomicBoolean syntheticDuringDispatch = new AtomicBoolean();
 		canvas.addKeyListener(new KeyAdapter() {
@@ -45,7 +46,9 @@ public class Rs2KeyboardTest {
 			}
 		});
 
-		Rs2Keyboard.dispatchKeyEvent(canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_A, 'a', 0);
+		Method deliver = Rs2Keyboard.class.getDeclaredMethod("deliver", Canvas.class, int.class, int.class, char.class);
+		deliver.setAccessible(true);
+		deliver.invoke(null, canvas, KeyEvent.KEY_PRESSED, KeyEvent.VK_A, 'a');
 
 		assertTrue(syntheticDuringDispatch.get());
 		assertFalse(BotEventGuard.isSynthetic());

@@ -5,26 +5,42 @@ import net.runelite.api.QuestState;
 import net.runelite.api.Skill;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.gameval.ItemID;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.plugins.itemcharges.ItemChargeConfig;
+import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.plugins.microbot.shortestpath.Transport;
 import net.runelite.client.plugins.microbot.shortestpath.WorldPointUtil;
 import net.runelite.client.plugins.microbot.shortestpath.TransportVarPlayer;
 import net.runelite.client.plugins.microbot.shortestpath.TransportVarbit;
 import net.runelite.client.plugins.microbot.util.magic.Runes;
+import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
+import net.runelite.client.plugins.microbot.util.equipment.Rs2Equipment;
+import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
+import net.runelite.client.plugins.microbot.util.leaguetransport.LeaguesRegion;
+import net.runelite.client.plugins.microbot.util.leaguetransport.Rs2LeaguesTransport;
+import net.runelite.client.plugins.microbot.util.poh.PohTeleports;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.lang.reflect.Method;
+import java.util.stream.Stream;
 
 public class PathfinderConfigTransportRefreshHashTest {
 
@@ -58,30 +74,61 @@ public class PathfinderConfigTransportRefreshHashTest {
         assertEquals(0, PathfinderConfig.chronicleChargeState("0"));
         assertEquals(1, PathfinderConfig.chronicleChargeState("1"));
         assertEquals(1, PathfinderConfig.chronicleChargeState("12"));
+        assertEquals(1, PathfinderConfig.chronicleChargeState(" 12 "));
+        assertEquals(-1, PathfinderConfig.chronicleChargeState("9999999999999999999999999999"));
     }
 
     @Test
-    public void restoringEarlierPolicyRestoresItsBlockedEdges() {
+    public void bankedChronicleChargeUsabilityParticipatesInTheActualCacheKey() throws Exception {
+        PathfinderConfig config = new PathfinderConfig(null, new HashMap<>(), List.of(), null, null);
+        config.setUseBankItems(true);
+        config.setBankTeleportsOnly(true);
+        ConfigManager settings = mock(ConfigManager.class);
+        when(settings.getRSProfileConfiguration(ItemChargeConfig.GROUP, ItemChargeConfig.KEY_CHRONICLE))
+                .thenReturn("1", "12", "0", "invalid");
+        Rs2LeaguesTransport.LeaguesContext leagues = mock(Rs2LeaguesTransport.LeaguesContext.class);
+        when(leagues.getUnlockedRegions()).thenReturn(EnumSet.noneOf(LeaguesRegion.class));
+        try (MockedStatic<Microbot> microbot = mockStatic(Microbot.class);
+             MockedStatic<Rs2Inventory> inventory = mockStatic(Rs2Inventory.class);
+             MockedStatic<Rs2Equipment> equipment = mockStatic(Rs2Equipment.class);
+             MockedStatic<Rs2Bank> bank = mockStatic(Rs2Bank.class);
+             MockedStatic<PohTeleports> house = mockStatic(PohTeleports.class)) {
+            microbot.when(Microbot::getConfigManager).thenReturn(settings);
+            inventory.when(Rs2Inventory::items).thenAnswer(invocation -> Stream.empty());
+            equipment.when(Rs2Equipment::all).thenAnswer(invocation -> Stream.empty());
+            bank.when(Rs2Bank::getAll).thenAnswer(invocation -> Stream.empty());
+            bank.when(() -> Rs2Bank.hasItem(ItemID.CHRONICLE)).thenReturn(true);
+
+            Method cacheKey = PathfinderConfig.class.getDeclaredMethod("computeTransportRefreshCacheKeyHash",
+                    WorldPoint.class, Rs2LeaguesTransport.LeaguesContext.class, boolean.class);
+            cacheKey.setAccessible(true);
+            int oneCharge = (Integer) cacheKey.invoke(config, null, leagues, false);
+            int twelveCharges = (Integer) cacheKey.invoke(config, null, leagues, false);
+            int noCharges = (Integer) cacheKey.invoke(config, null, leagues, false);
+            int invalidCharges = (Integer) cacheKey.invoke(config, null, leagues, false);
+
+            assertEquals("spending a charge while still usable must keep the key", oneCharge, twelveCharges);
+            assertNotEquals("the final charge must invalidate the route cache", oneCharge, noCharges);
+            assertNotEquals("unknown charge evidence must not reuse a known charged verdict", oneCharge, invalidCharges);
+        }
+    }
+
+    @Test
+    public void restoringEarlierPolicyRestoresItsBlockedEdges() throws Exception {
         PathfinderConfig config = new PathfinderConfig(null, new HashMap<>(), List.of(), null, null);
         WorldPoint from = new WorldPoint(3200, 3200, 0);
         WorldPoint to = new WorldPoint(3201, 3200, 0);
         int fromPacked = WorldPointUtil.packWorldPoint(from);
         int toPacked = WorldPointUtil.packWorldPoint(to);
         long edge = PathfinderConfig.transportEdgeKey(fromPacked, toPacked);
-        PathfinderConfig.TransportRefreshSnapshot blocked =
-                PathfinderConfig.TransportRefreshSnapshot.capture(1, 1, new int[0],
-                        new int[0], new int[0], new int[0], new int[0],
-                        new HashMap<>(), Set.of(), Set.of(edge));
-        PathfinderConfig.TransportRefreshSnapshot open =
-                PathfinderConfig.TransportRefreshSnapshot.capture(2, 2, new int[0],
-                        new int[0], new int[0], new int[0], new int[0],
-                        new HashMap<>(), Set.of(), Set.of());
+        Object blocked = capture(1, Set.of(edge));
+        Object open = capture(2, Set.of());
 
-        blocked.restoreInto(config);
+        restore(blocked, config);
         assertTrue(config.isBlockedTransportEdge(fromPacked, toPacked));
-        open.restoreInto(config);
+        restore(open, config);
         assertFalse(config.isBlockedTransportEdge(fromPacked, toPacked));
-        blocked.restoreInto(config);
+        restore(blocked, config);
         assertTrue("A/B/A cache hit must restore A's edge policy",
                 config.isBlockedTransportEdge(fromPacked, toPacked));
 
@@ -90,12 +137,50 @@ public class PathfinderConfigTransportRefreshHashTest {
         int learnedFromPacked = WorldPointUtil.packWorldPoint(learnedFrom);
         int learnedToPacked = WorldPointUtil.packWorldPoint(learnedTo);
         config.learnBlockedEdge(learnedFrom, learnedTo, "test");
-        open.restoreInto(config);
+        restore(open, config);
         assertTrue("restoring a snapshot must retain blocks learned after it was captured",
                 config.isBlockedTransportEdge(learnedFromPacked, learnedToPacked));
         config.unlearnBlockedEdge(learnedFrom, learnedTo, "test");
-        open.restoreInto(config);
+        restore(open, config);
         assertFalse(config.isBlockedTransportEdge(learnedFromPacked, learnedToPacked));
+    }
+
+    private static Object capture(int key, Set<Long> blockedEdges) throws Exception {
+        return capture(key, blockedEdges, Set.of());
+    }
+
+    private static Object capture(int key, Set<Long> blockedEdges, Set<Long> learnedEdges) throws Exception {
+        Class<?> snapshotType = Class.forName(PathfinderConfig.class.getName() + "$TransportRefreshSnapshot");
+        Method capture = snapshotType.getDeclaredMethod("capture", int.class, int.class,
+                int[].class, int[].class, int[].class, int[].class, int[].class,
+                Map.class, Set.class, Set.class, Set.class);
+        capture.setAccessible(true);
+        return capture.invoke(null, key, key, new int[0], new int[0], new int[0], new int[0], new int[0],
+                new HashMap<>(), Set.of(), blockedEdges, learnedEdges);
+    }
+
+    private static void restore(Object snapshot, PathfinderConfig config) throws Exception {
+        Method restore = snapshot.getClass().getDeclaredMethod("restoreInto", PathfinderConfig.class);
+        restore.setAccessible(true);
+        restore.invoke(snapshot, config);
+    }
+
+    @Test
+    public void restoringSnapshotDoesNotReviveAnEdgeUnlearnedAfterCapture() throws Exception {
+        PathfinderConfig config = new PathfinderConfig(null, new HashMap<>(), List.of(), null, null);
+        WorldPoint from = new WorldPoint(3300, 3300, 0);
+        WorldPoint to = new WorldPoint(3301, 3300, 0);
+        int fromPacked = WorldPointUtil.packWorldPoint(from);
+        int toPacked = WorldPointUtil.packWorldPoint(to);
+        long edge = PathfinderConfig.transportEdgeKey(fromPacked, toPacked);
+        assertTrue(config.learnBlockedEdge(from, to, "test"));
+        Object capturedWhileLearned = capture(3, config.getBlockedTransportEdgesPacked(), Set.of(edge));
+
+        assertTrue(config.unlearnBlockedEdge(from, to, "test"));
+        restore(capturedWhileLearned, config);
+
+        assertFalse("a cached policy must not revive a withdrawn learned refusal",
+                config.isBlockedTransportEdge(fromPacked, toPacked));
     }
 
     @Test

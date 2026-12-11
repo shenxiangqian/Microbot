@@ -25,3 +25,13 @@ Microbot.doInvoke(entry, clickArea);
 **Hovers:** `Rs2Npc.hoverOverActor`, `Rs2GameObject.hoverOverObject`, `Rs2Tile.hoverOverTile` and `Rs2TileObjectModel.hover` pass the clickbox through `Rs2UiHelper.clearHoverArea` and return `false` without moving the pointer or turning the camera when the target is covered or has no clickbox.
 
 **Defensive check:** `Rs2UiHelperClearClickAreaTest` covers a clear target, a half-covered one, a covered one that the camera turn clears, one that stays covered and the fallback rectangle.
+
+## 2. Read live compositions and line of sight on the client thread
+
+Getting an `NPCComposition` on the client thread does not make its later `getActions`, `transform` or `getId` calls safe on a script thread. Resolve the composition and copy the action array in the same `runOnClientThreadOptional` call; return the action snapshot or resolved ID. A disappearing NPC may have no composition, so action filters must return `false` instead of transforming `null`. Player line-of-sight checks must also read the locations, world view and collision data in one client-thread call.
+
+**Why this matters:** custom `interact` overloads and `getNpcWithAction` moved definition lookup onto the client thread but kept composition reads on the worker, and the player line-of-sight helper read live world-view data off-thread.
+
+**Where this applies:** `Rs2NpcModel.click/interact`, `Rs2Npc.getNpcWithAction`, `Rs2PlayerModel.hasLineOfSight` and `Rs2CompositionHelper`.
+
+**Defensive check:** `ClientThreadGuardrailTest` rejects direct composition and world-view calls outside client-thread lambdas.

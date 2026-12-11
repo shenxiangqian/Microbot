@@ -44,7 +44,8 @@ public class PluginManagerAlwaysOnTest
 	public void setUp()
 	{
 		configManager = mock(ConfigManager.class);
-		pluginManager = new PluginManager(false, mock(EventBus.class), mock(Scheduler.class), configManager, () -> null, null);
+		pluginManager = new PluginManager(false, false, mock(EventBus.class), mock(Scheduler.class), configManager,
+			() -> null, new PluginModuleFactory());
 	}
 
 	@Test

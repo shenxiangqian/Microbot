@@ -87,6 +87,26 @@ public class ConsoleLogAppenderTest
 	}
 
 	@Test
+	public void forwardedLogKeepsMetadataForConsoleDisplayOptions()
+	{
+		StringBuilder console = new StringBuilder();
+		ConsoleLogAppender appender = new ConsoleLogAppender(console::append);
+		appender.setContext(context);
+		appender.start();
+		Logger logger = context.getLogger("example.ConsoleProbe");
+		logger.addAppender(appender);
+
+		logger.warn("metadata probe");
+
+		String raw = console.toString().trim();
+		assertEquals("WARN", LogConsolePanel.getLogLevel(raw));
+		assertTrue(raw.contains("[" + Thread.currentThread().getName() + "]"));
+		assertTrue(raw.contains("example.ConsoleProbe - metadata probe"));
+		assertFalse(LogConsolePanel.formatText(raw, false, false, false).contains("example.ConsoleProbe"));
+		assertEquals(raw, LogConsolePanel.formatText(raw, true, true, true));
+	}
+
+	@Test
 	public void stoppingTheLoggerContextLeavesStdoutOpen()
 	{
 		CloseTrackingStream terminal = new CloseTrackingStream();

@@ -381,3 +381,13 @@ Weight-reducing gear uses one id in the bank and inventory and another while wor
 An owning script can set `withMissingSupplyHandler` on its Inventory Setup loader to keep its scheduled loop alive while `TerminalLogoutPrompt` closes the bank and requests logout. Do not show a blocking shortage notification or cancel that loop until `LOGGED_OUT` is observed. The default loader policy stays unchanged when no handler is supplied; ordinary breaks and world hops do not arm terminal Auto Login suppression.
 
 The observed terminal state is `LOGIN_SCREEN`; loading, hopping, connection loss and login transitions are not successful logout. A terminal prompt requests Auto Login suppression once across its retries so an explicit script/Auto Login restart is not repeatedly re-blocked by the old prompt.
+
+## 28. Include charge usability when caching an item transport
+
+Owning the same item id and quantity does not mean its teleport remains usable. The Chronicle keeps its item id when its final charge is spent. Include the known-positive, empty or unknown charge state in the transport cache key, including a banked Chronicle when the banking policy permits it. Treat missing or malformed charge configuration as unknown instead of throwing or assuming it is charged.
+
+**Why this matters:** Reusing a cache keyed only by item quantities can retain a teleport after its final charge disappears. Requiring the exact positive charge count instead also invalidates the cache after every successful use.
+
+**Where this applies:** `PathfinderConfig` transport cache keys and Chronicle item requirements.
+
+**Defensive check:** `PathfinderConfigTransportRefreshHashTest` checks equal keys for 1 and 12 charges, and different keys for empty or invalid charge evidence.

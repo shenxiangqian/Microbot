@@ -233,14 +233,11 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                 }
             }
 
-            final NPCComposition npcComposition = Microbot.getClientThread().runOnClientThreadOptional(
-                    () -> Microbot.getClient().getNpcDefinition(getId())).orElse(null);
-            if (npcComposition == null) {
-                log.error("Error interacting with NPC '{}' for action '{}': NPCComposition is null", npcName, action);
-                return false;
-            }
-
-            final String[] actions = npcComposition.getActions();
+            final String[] actions = Microbot.getClientThread().runOnClientThreadOptional(() -> {
+                NPCComposition composition = Microbot.getClient().getNpcDefinition(getId());
+                String[] availableActions = composition == null ? null : composition.getActions();
+                return availableActions == null ? null : availableActions.clone();
+            }).orElse(null);
             if (actions == null) {
                 log.error("Error interacting with NPC '{}' for action '{}': Actions are null", npcName, action);
                 return false;
@@ -312,14 +309,11 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
 
         Microbot.status = action + " " + npcName;
         try {
-            final NPCComposition npcComposition = Microbot.getClientThread().runOnClientThreadOptional(
-                    () -> Microbot.getClient().getNpcDefinition(getId())).orElse(null);
-            if (npcComposition == null) {
-                log.error("Error interacting with NPC '{}' for action '{}': NPCComposition is null", npcName, action);
-                return false;
-            }
-
-            final String[] actions = npcComposition.getActions();
+            final String[] actions = Microbot.getClientThread().runOnClientThreadOptional(() -> {
+                NPCComposition composition = Microbot.getClient().getNpcDefinition(getId());
+                String[] availableActions = composition == null ? null : composition.getActions();
+                return availableActions == null ? null : availableActions.clone();
+            }).orElse(null);
             if (actions == null) {
                 log.error("Error interacting with NPC '{}' for action '{}': Actions are null", npcName, action);
                 return false;
@@ -386,14 +380,11 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
 
         Microbot.status = action + " " + npcName;
         try {
-            final NPCComposition npcComposition = Microbot.getClientThread().runOnClientThreadOptional(
-                    () -> Microbot.getClient().getNpcDefinition(getId())).orElse(null);
-            if (npcComposition == null) {
-                log.error("Error interacting with NPC '{}' for action '{}': NPCComposition is null", npcName, action);
-                return false;
-            }
-
-            final String[] actions = npcComposition.getActions();
+            final String[] actions = Microbot.getClientThread().runOnClientThreadOptional(() -> {
+                NPCComposition composition = Microbot.getClient().getNpcDefinition(getId());
+                String[] availableActions = composition == null ? null : composition.getActions();
+                return availableActions == null ? null : availableActions.clone();
+            }).orElse(null);
             if (actions == null) {
                 log.error("Error interacting with NPC '{}' for action '{}': Actions are null", npcName, action);
                 return false;

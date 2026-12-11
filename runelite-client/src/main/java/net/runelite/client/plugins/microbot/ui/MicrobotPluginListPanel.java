@@ -150,7 +150,7 @@ public class MicrobotPluginListPanel extends MicrobotPluginPanel {
         this.externalPluginManager = externalPluginManager;
         this.configPanelProvider = configPanelProvider;
         this.microbotPluginManager = microbotPluginManager;
-        this.localPluginsPanelProvider = null;
+        this.localPluginsPanelProvider = localPluginsPanelProvider;
 
         muxer = new MicrobotMultiplexingPluginPanel(this) {
             @Override

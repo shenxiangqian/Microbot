@@ -406,7 +406,8 @@ public class RuneLite
 			final ClientLoader clientLoader = new ClientLoader(
 				okHttpClient,
 				runtimeConfigLoader,
-				(String) options.valueOf("jav_config"));
+				(String) options.valueOf("jav_config"),
+				(String) options.valueOf("profile"));
 
 			new Thread(() ->
 			{

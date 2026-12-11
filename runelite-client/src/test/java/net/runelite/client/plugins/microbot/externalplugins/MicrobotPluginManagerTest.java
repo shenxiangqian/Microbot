@@ -19,6 +19,7 @@ import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.events.ClientShutdown;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginManager;
+import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.microbot.MicrobotApi;
 import net.runelite.client.plugins.microbot.externalplugins.LivePluginManager.OperationResult;
 import okhttp3.HttpUrl;
@@ -45,6 +46,7 @@ public class MicrobotPluginManagerTest {
     private LivePluginManager lifecycle;
     private MicrobotPluginManifest manifest;
     private MicrobotPluginManager manager;
+    private PluginManager pluginManager;
     private int responseCode = 200;
 
     @Before
@@ -68,13 +70,17 @@ public class MicrobotPluginManagerTest {
                 .message("Fixture response")
                 .body(ResponseBody.create(MediaType.parse("application/java-archive"), ARTIFACT))
                 .build()).build();
+        pluginManager = mock(PluginManager.class);
         manager = new MicrobotPluginManager(http, client, mock(EventBus.class),
-                mock(PluginManager.class), config, telemetry, lifecycle);
+                pluginManager, config, telemetry, lifecycle);
     }
 
     @After
-    public void tearDown() {
+    public void tearDown() throws Exception {
         manager.onClientShutdown(new ClientShutdown());
+        Field downloads = MicrobotPluginManager.class.getDeclaredField("downloads");
+        downloads.setAccessible(true);
+        ((ExecutorService) downloads.get(manager)).shutdownNow();
     }
 
     @Test
@@ -190,7 +196,7 @@ public class MicrobotPluginManagerTest {
         assertFalse(manager.isHubInstalled("SecretPlugin"));
         assertTrue(manager.isHubInstalled("AutoMinerPlugin"));
         assertTrue(manager.isHubInstalled("FixturePlugin"));
-        assertTrue(manager.isLoadedFromHub("AutoMinerPlugin"));
+        assertFalse("an installation record alone is not a loaded plugin", manager.isLoadedFromHub("AutoMinerPlugin"));
         assertFalse(manager.isLoadedFromHub("SecretPlugin"));
     }
 
@@ -208,60 +214,66 @@ public class MicrobotPluginManagerTest {
         assertFalse(manager.isLoadedFromHub("FixturePlugin"));
     }
 
-    private static class InstallTimePlugin extends Plugin {
-    }
+    @Test
+    public void installedMetadataContainsVersionAndHashRatherThanFileTimes() {
+        when(config.getConfiguration("microbotPluginVersions", "plugin.FixturePlugin"))
+                .thenReturn("1.2.3:" + HASH);
 
-    private void installJar(Path jar) throws Exception {
-        Constructor<LivePluginManager.PluginEntry> constructor = LivePluginManager.PluginEntry.class.getDeclaredConstructor(
-                String.class, String.class, String.class, Path.class, boolean.class, String.class, List.class, String.class);
-        constructor.setAccessible(true);
-        when(lifecycle.getInstalledPlugins()).thenReturn(Collections.singletonList(constructor.newInstance("id", "Name", "1.0",
-                jar, true, "Ready", Collections.singletonList(InstallTimePlugin.class.getName()), null)));
+        assertEquals("1.2.3", manager.getInstalledPluginVersion("FixturePlugin").get());
+        assertFalse(manager.getInstalledPluginVersion("UnknownPlugin").isPresent());
     }
 
     @Test
-    public void installTimesAreTheJarFileTimes() throws Exception {
-        Path jar = Files.createTempFile("install-time", ".jar");
-        try {
-            Files.setLastModifiedTime(jar, java.nio.file.attribute.FileTime.fromMillis(123_000L));
-            installJar(jar);
-
-            assertEquals(Long.valueOf(123_000L), manager.getInstallTimes().get(InstallTimePlugin.class.getName()));
-        } finally {
-            Files.deleteIfExists(jar);
+    public void incompleteInstalledMetadataDoesNotClaimAnInstalledVersion() {
+        for (String record : java.util.Arrays.asList("1.2.3", "1.2.3:", ":" + HASH, "")) {
+            when(config.getConfiguration("microbotPluginVersions", "plugin.FixturePlugin")).thenReturn(record);
+            assertFalse("invalid version record: " + record,
+                    manager.getInstalledPluginVersion("FixturePlugin").isPresent());
         }
+        assertFalse(manager.getInstalledPluginVersion(null).isPresent());
+        assertFalse(manager.getInstalledPluginVersion("").isPresent());
     }
 
     @Test
-    public void installTimeIsZeroForAMissingJarAndAbsentForABuiltInPlugin() throws Exception {
-        installJar(Paths.get("does-not-exist.jar"));
-        assertEquals(Long.valueOf(0L), manager.getInstallTimes().get(InstallTimePlugin.class.getName()));
+    public void installedInstancesExcludeInternalAndHiddenPlugins() {
+        Plugin external = new HubFixturePlugin();
+        when(pluginManager.getPlugins()).thenReturn(java.util.Arrays.asList(
+                external, new InternalFixturePlugin(), new HiddenFixturePlugin()));
 
-        when(lifecycle.getInstalledPlugins()).thenReturn(Collections.emptyList());
-        assertTrue(manager.getInstallTimes().isEmpty());
+        assertEquals(Collections.singletonList(external), manager.getInstalledPlugins());
+        assertTrue(manager.isLoaded("HubFixturePlugin"));
+        assertTrue(manager.isLoaded("hubfixtureplugin"));
+        assertFalse(manager.isLoaded("InternalFixturePlugin"));
     }
 
     @Test
-    public void hubInternalNameComesFromTheOwningHubArtifact() throws Exception {
-        Constructor<LivePluginManager.PluginEntry> constructor = LivePluginManager.PluginEntry.class.getDeclaredConstructor(
-                String.class, String.class, String.class, Path.class, boolean.class, String.class, List.class, String.class);
-        constructor.setAccessible(true);
-        Plugin hubPlugin = new HubFixturePlugin();
-        Plugin localPlugin = new LocalFixturePlugin();
-        LivePluginManager.PluginEntry hub = constructor.newInstance("hub", "Hub", "1.0", Paths.get("Hub.jar"), true, "Ready",
-                Collections.singletonList(HubFixturePlugin.class.getName()), "HubArtifact");
-        LivePluginManager.PluginEntry local = constructor.newInstance("local", "Local", "1.0", Paths.get("Local.jar"), true, "Ready",
-                Collections.singletonList(LocalFixturePlugin.class.getName()), null);
-        when(lifecycle.getInstalledPlugins()).thenReturn(java.util.Arrays.asList(local, hub));
-
-        assertEquals("HubArtifact", manager.getHubInternalName(hubPlugin));
-        assertNull(manager.getHubInternalName(localPlugin));
+    @SuppressWarnings("unchecked")
+    public void hubLoadedStateRequiresTheOwningLoaderAndACurrentPluginInstance() throws Exception {
+        HubFixturePlugin external = new HubFixturePlugin();
+        when(pluginManager.getPlugins()).thenReturn(Collections.singletonList(external));
+        Field loaders = MicrobotPluginManager.class.getDeclaredField("loaders");
+        loaders.setAccessible(true);
+        java.util.Map<String, java.net.URLClassLoader> loaded =
+                (java.util.Map<String, java.net.URLClassLoader>) loaders.get(manager);
+        try (java.net.URLClassLoader wrongLoader = new java.net.URLClassLoader(new java.net.URL[0])) {
+            loaded.put("HubFixturePlugin", wrongLoader);
+            assertFalse(manager.isLoadedFromHub("HubFixturePlugin"));
+            loaded.clear();
+        }
+        assertFalse(manager.isLoadedFromHub("HubFixturePlugin"));
+        assertTrue(manager.isLoaded("HubFixturePlugin"));
     }
 
+    @PluginDescriptor(name = "Hub fixture", isExternal = true)
     public static class HubFixturePlugin extends Plugin {
     }
 
-    public static class LocalFixturePlugin extends Plugin {
+    @PluginDescriptor(name = "Internal fixture")
+    public static class InternalFixturePlugin extends Plugin {
+    }
+
+    @PluginDescriptor(name = "Hidden fixture", isExternal = true, hidden = true)
+    public static class HiddenFixturePlugin extends Plugin {
     }
 
     @Test
@@ -291,7 +303,9 @@ public class MicrobotPluginManagerTest {
         LivePluginManager.PluginEntry local = constructor.newInstance("fixture.FixturePlugin", "Fixture", "2.0.0",
                 Paths.get("FixturePlugin.jar"), false, "Ready", Collections.singletonList("fixture.FixturePlugin"), null);
         when(lifecycle.getInstalledPlugins()).thenReturn(Collections.singletonList(local));
-        manager.loadSideLoadPlugins();
+        Field localPluginsLoaded = MicrobotPluginManager.class.getDeclaredField("localPluginsLoaded");
+        localPluginsLoaded.setAccessible(true);
+        localPluginsLoaded.setBoolean(manager, true);
 
         assertEquals("2.0.0", manager.getInstalledPluginVersion("FixturePlugin").get());
 

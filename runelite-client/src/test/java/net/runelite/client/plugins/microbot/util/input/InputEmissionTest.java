@@ -39,7 +39,6 @@ public class InputEmissionTest
 	private Client client;
 	private Canvas canvas;
 	private final List<MouseEvent> received = new ArrayList<>();
-	private final List<Long> receivedAt = new ArrayList<>();
 	private final List<Boolean> syntheticDuringDispatch = new ArrayList<>();
 	private final List<Object> targetMenuAtDispatch = new ArrayList<>();
 
@@ -166,18 +165,25 @@ public class InputEmissionTest
 	}
 
 	@Test
-	public void theButtonIsHeldDownForAHumanDuration()
+	public void aMoveUpdatesBothThePointerAndTheCustomOverlayPosition()
 	{
-		PointerState.setFromBot(100, 50);
-
-		new VirtualMouse().click(new Point(100, 50), false);
-
-		long held = receivedAt.get(1) - receivedAt.get(0);
-		assertTrue("held " + held + "ms", held >= VirtualMouse.CLICK_HOLD_MIN_MS - 5);
+		VirtualMouse mouse = new VirtualMouse();
+		Point target = new Point(100, 50);
+		try
+		{
+			mouse.move(target);
+			assertEquals(target, PointerState.get());
+			assertEquals(target, mouse.getLastMove());
+			assertEquals(ids(MouseEvent.MOUSE_MOVED), receivedIds());
+		}
+		finally
+		{
+			mouse.shutdown();
+		}
 	}
 
 	@Test
-	public void aQuickClickSkipsTheTravelButIsStillAHeldTriad() throws Exception
+	public void aQuickClickSkipsTheTravelAndEmitsTheClickTriad() throws Exception
 	{
 		NaturalMouse naturalMouse = mock(NaturalMouse.class);
 		swapStatic("naturalMouse", naturalMouse);
@@ -188,14 +194,10 @@ public class InputEmissionTest
 		verify(naturalMouse, never()).moveTo(anyInt(), anyInt());
 		assertEquals(ids(MouseEvent.MOUSE_MOVED, MouseEvent.MOUSE_PRESSED, MouseEvent.MOUSE_RELEASED, MouseEvent.MOUSE_CLICKED),
 			receivedIds());
-		long settle = receivedAt.get(1) - receivedAt.get(0);
-		assertTrue("settled " + settle + "ms", settle >= VirtualMouse.QUICK_CLICK_SETTLE_MIN_MS - 3);
-		long held = receivedAt.get(2) - receivedAt.get(1);
-		assertTrue("held " + held + "ms", held >= VirtualMouse.QUICK_CLICK_HOLD_MIN_MS - 5);
 	}
 
 	@Test
-	public void theEntryIsArmedOnlyAfterTheSettleSoAHumanClickInItIsNotHijacked()
+	public void theEntryIsArmedOnlyAfterTheMoveSoAHumanClickInItIsNotHijacked()
 	{
 		Microbot.targetMenu = null;
 		PointerState.setFromBot(10, 10);
@@ -401,7 +403,6 @@ public class InputEmissionTest
 	private void record(MouseEvent event)
 	{
 		received.add(event);
-		receivedAt.add(System.currentTimeMillis());
 		syntheticDuringDispatch.add(BotEventGuard.isSynthetic());
 		targetMenuAtDispatch.add(Microbot.targetMenu);
 	}

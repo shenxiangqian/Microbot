@@ -86,6 +86,7 @@ public class PathfinderItemRequirementTest {
                                 itemId -> itemId == heldItemId).isPresent())
                         .collect(Collectors.toMap(Transport::getDisplayInfo, Transport::getDestination));
                 boolean allowed = heldItemId != -1 && (policy == TeleportationItem.INVENTORY
+                        || policy == TeleportationItem.INVENTORY_AND_BANK
                         || (policy == TeleportationItem.INVENTORY_NON_CONSUMABLE
                         && heldItemId == ItemID.SLAYER_RING_ETERNAL));
                 assertEquals("Item " + heldItemId + " with policy " + policy,

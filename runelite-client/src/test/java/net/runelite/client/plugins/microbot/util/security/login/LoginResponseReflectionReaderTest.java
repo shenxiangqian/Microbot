@@ -1,10 +1,18 @@
 package net.runelite.client.plugins.microbot.util.security.login;
 
 import org.junit.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -55,10 +63,59 @@ public class LoginResponseReflectionReaderTest
 		assertEquals(
 			System.getProperty("runelite.injected-client.version"),
 			mapping.getInjectedClientVersion());
-		assertEquals("bf", mapping.getOwner());
-		assertEquals("ci", mapping.getLine1());
-		assertEquals("cx", mapping.getLine2());
-		assertEquals("ce", mapping.getLine3());
+		assertEquals("by", mapping.getOwner());
+		assertEquals("cx", mapping.getLine1());
+		assertEquals("cu", mapping.getLine2());
+		assertEquals("cf", mapping.getLine3());
+	}
+
+	@Test
+	public void bundledMappingFollowsLoginResponseWriterArgumentOrder() throws IOException
+	{
+		LoginResponseReflectionReader.Mapping mapping = LoginResponseReflectionReader.Mapping.load();
+		assertNotNull(mapping);
+		Map<Integer, String> fieldsByArgument = new HashMap<>();
+		// bx.az handles server login results through this writer. Inspect bytes only:
+		// reflecting or invoking it would initialize the real game client's static state.
+		try (InputStream input = getClass().getResourceAsStream("/qx.class"))
+		{
+			assertNotNull("Injected login response writer must be on the test classpath", input);
+			new ClassReader(input).accept(new ClassVisitor(Opcodes.ASM9)
+			{
+				@Override
+				public MethodVisitor visitMethod(int access, String name, String descriptor,
+					String signature, String[] exceptions)
+				{
+					if (!name.equals("ai")
+						|| !descriptor.equals("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V"))
+					{
+						return null;
+					}
+					return new MethodVisitor(Opcodes.ASM9)
+					{
+						private int loadedArgument = -1;
+
+						@Override
+						public void visitVarInsn(int opcode, int variable)
+						{
+							loadedArgument = opcode == Opcodes.ALOAD ? variable : -1;
+						}
+
+						@Override
+						public void visitFieldInsn(int opcode, String owner, String name, String descriptor)
+						{
+							if (opcode == Opcodes.PUTSTATIC && descriptor.equals("Ljava/lang/String;"))
+							{
+								fieldsByArgument.put(loadedArgument, owner + "." + name);
+							}
+						}
+						};
+					}
+				}, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+		}
+		assertEquals(mapping.getOwner() + "." + mapping.getLine1(), fieldsByArgument.get(0));
+		assertEquals(mapping.getOwner() + "." + mapping.getLine2(), fieldsByArgument.get(1));
+		assertEquals(mapping.getOwner() + "." + mapping.getLine3(), fieldsByArgument.get(2));
 	}
 
 	@Test

@@ -55,6 +55,7 @@ import net.runelite.client.task.Schedule;
 import net.runelite.client.task.ScheduledMethod;
 import net.runelite.client.task.Scheduler;
 import net.runelite.client.ui.SplashScreen;
+import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.util.GameEventManager;
 import net.runelite.client.util.ReflectUtil;
 
@@ -90,6 +91,8 @@ public class PluginManager {
     private final ConfigManager configManager;
     private final Provider<GameEventManager> sceneTileManager;
     private final PluginModuleFactory pluginModuleFactory;
+    @com.google.inject.Inject(optional = true)
+    private Provider<OverlayManager> overlayManager;
     private final List<Plugin> plugins = new CopyOnWriteArrayList<>();
     private final Map<Plugin, Throwable> shutdownFailures = new ConcurrentHashMap<>();
     private final Set<Plugin> unloadingPlugins = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -98,6 +101,11 @@ public class PluginManager {
 
     public void addPlugin(Plugin plugin) {
         plugins.add(plugin);
+    }
+
+    @VisibleForTesting
+    void setOverlayManager(Provider<OverlayManager> overlayManager) {
+        this.overlayManager = overlayManager;
     }
 
     @Inject
@@ -135,7 +143,7 @@ public class PluginManager {
                         if (activePlugins.contains(plugin)) {
                             stopPlugin(plugin);
                         } else {
-                            startPlugin(plugin);
+                            startPlugin(plugin, false);
                         }
                     }
                 } catch (PluginInstantiationException e) {
@@ -216,7 +224,7 @@ public class PluginManager {
             try {
                 Runnable runnable = () -> {
                     try {
-                            startPlugin(plugin);
+                            startPlugin(plugin, false);
                         } catch (PluginInstantiationException ex) {
                             log.error("Unable to start plugin {}", plugin.getClass().getSimpleName(), ex);
                         }
@@ -345,10 +353,11 @@ public class PluginManager {
 			if (safeMode && !pluginDescriptor.loadInSafeMode())
 			{
 				log.debug("Disabling {} due to safe mode", clazz);
-				// also disable the plugin from autostarting later
-				configManager.setConfiguration(RuneLiteConfig.GROUP_NAME,
-					(Strings.isNullOrEmpty(pluginDescriptor.configName()) ? clazz.getSimpleName() : pluginDescriptor.configName()).toLowerCase(),
-					false);
+				if (!StartupRecovery.mode().isTemporary())
+				{
+					// Temporary recovery must not overwrite the account's normal plugin choices.
+					configManager.setConfiguration(RuneLiteConfig.GROUP_NAME, getPluginConfigurationKey(clazz), false);
+				}
 				continue;
 			}
 
@@ -402,7 +411,7 @@ public class PluginManager {
         // plugins always start in the EDT
         assert SwingUtilities.isEventDispatchThread();
 
-        if (unloadingPlugins.contains(plugin)
+        if (!plugins.contains(plugin) || unloadingPlugins.contains(plugin)
                 || activePlugins.contains(plugin) || !isPluginEnabled(plugin)) {
             return false;
         }
@@ -475,23 +484,42 @@ public class PluginManager {
         // plugins always stop in the EDT
         assert SwingUtilities.isEventDispatchThread();
 
-        if (!activePlugins.remove(plugin)) {
+        if (!activePlugins.remove(plugin) && !shutdownFailures.containsKey(plugin)) {
             return false;
         }
 
-        unschedule(plugin);
+        StartupRecovery.pluginStopped(plugin.getClass().getSimpleName());
+        scheduler.unregister(plugin);
         eventBus.unregister(plugin);
 
         try {
             plugin.shutDown();
-
-            log.debug("Plugin {} is now stopped", plugin.getClass().getSimpleName());
-            eventBus.post(new PluginChanged(plugin, false));
+            shutdownFailures.remove(plugin);
         } catch (Exception ex) {
+            shutdownFailures.put(plugin, ex);
             throw new PluginInstantiationException(ex);
+        } catch (Error ex) {
+            shutdownFailures.put(plugin, ex);
+            throw ex;
+        } finally {
+            removePluginOverlays(plugin);
+            // The instance is inactive even when shutDown failed, so every panel must see the stop.
+            eventBus.post(new PluginChanged(plugin, false));
         }
 
+        log.debug("Plugin {} is now stopped", plugin.getClass().getSimpleName());
         return true;
+    }
+
+    private void removePluginOverlays(Plugin plugin) {
+        try {
+            OverlayManager manager = overlayManager == null ? null : overlayManager.get();
+            if (manager != null) {
+                manager.removeIf(overlay -> overlay.getPlugin() == plugin);
+            }
+        } catch (Exception | LinkageError ex) {
+            log.warn("Failed to remove overlays for stopped plugin {}", plugin.getClass().getSimpleName(), ex);
+        }
     }
 
     public boolean isActive(Plugin plugin) {
@@ -503,9 +531,10 @@ public class PluginManager {
     }
 
     public void setPluginEnabled(Plugin plugin, boolean enabled) {
-        final PluginDescriptor pluginDescriptor = plugin.getClass().getAnnotation(PluginDescriptor.class);
-        final String keyName = Strings.isNullOrEmpty(pluginDescriptor.configName()) ? plugin.getClass().getSimpleName() : pluginDescriptor.configName();
-        configManager.setConfiguration(RuneLiteConfig.GROUP_NAME, keyName.toLowerCase(), String.valueOf(enabled));
+        if (!enabled && isPluginAlwaysOn(plugin)) {
+            return;
+        }
+        configManager.setConfiguration(RuneLiteConfig.GROUP_NAME, getPluginConfigurationKey(plugin.getClass()), String.valueOf(enabled));
 
         if (enabled) {
             List<Plugin> conflicts = conflictsForPlugin(plugin);
@@ -546,17 +575,23 @@ public class PluginManager {
      */
     public boolean isPluginEnabled(Plugin plugin) {
         final PluginDescriptor pluginDescriptor = plugin.getClass().getAnnotation(PluginDescriptor.class);
-        final String keyName = Strings.isNullOrEmpty(pluginDescriptor.configName()) ? plugin.getClass().getSimpleName() : pluginDescriptor.configName();
 
-        if (lowDetailMode && plugin instanceof LowMemoryPlugin) {
+        if (isPluginAlwaysOn(plugin) || lowDetailMode && plugin instanceof LowMemoryPlugin) {
             return true;
         }
 
-        final String value = configManager.getConfiguration(RuneLiteConfig.GROUP_NAME, keyName.toLowerCase());
-
-        if (pluginDescriptor.alwaysOn())
-            return true;
-
+        final String keyName = getPluginConfigurationKey(plugin.getClass());
+        String value = configManager.getConfiguration(RuneLiteConfig.GROUP_NAME, keyName);
+        String legacyKey = legacyPluginConfigurationKey(plugin.getClass());
+        if (value == null && !keyName.equals(legacyKey)
+                && plugins.stream().noneMatch(other -> other.getClass() != plugin.getClass()
+                    && legacyPluginConfigurationKey(other.getClass()).equals(legacyKey))) {
+            // Migrate only an unambiguous owner: a core plugin must not enable an external script.
+            value = configManager.getConfiguration(RuneLiteConfig.GROUP_NAME, legacyKey);
+            if (value != null) {
+                configManager.setConfiguration(RuneLiteConfig.GROUP_NAME, keyName, value);
+            }
+        }
         return value != null ? Boolean.parseBoolean(value) : pluginDescriptor.enabledByDefault();
     }
 
@@ -582,11 +617,7 @@ public class PluginManager {
                 throw new PluginInstantiationException("Unmet dependency for " + clazz.getSimpleName() + ": " + pluginDependency.value().getSimpleName());
             }
 
-            var module = dependency.get().getPublicModule();
-            if (module != null)
-            {
-                modules.add(module);
-            }
+            modules.add(pluginModuleFactory.dependencyModule(dependency.get()));
         }
 
         Plugin plugin;
@@ -640,6 +671,9 @@ public class PluginManager {
 
     public void remove(Plugin plugin) {
         plugins.remove(plugin);
+        unloadingPlugins.remove(plugin);
+        shutdownFailures.remove(plugin);
+        MicrobotPluginFailures.removed(plugin);
     }
 
     public Collection<Plugin> getPlugins() {

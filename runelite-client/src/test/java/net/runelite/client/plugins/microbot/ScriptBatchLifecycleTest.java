@@ -10,10 +10,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import net.runelite.api.Client;
 import net.runelite.client.plugins.microbot.util.Global;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 /**
@@ -222,6 +225,58 @@ public class ScriptBatchLifecycleTest
         {
             executor.shutdownNow();
             clientField.set(null, previousClient);
+        }
+    }
+
+    @Test public void waitEnteredWithInterruptAlreadySetPropagatesTheStop() throws Exception
+    {
+        Client client = mock(Client.class);
+        try (MockedStatic<Microbot> microbot = mockStatic(Microbot.class))
+        {
+            microbot.when(Microbot::getClient).thenReturn(client);
+            Thread.currentThread().interrupt();
+            try
+            {
+                Global.sleep(100);
+                fail("a wait between cancelled loop iterations must not return normally");
+            }
+            catch (ScriptInterruptedException expected)
+            {
+                assertTrue(Thread.currentThread().isInterrupted());
+                assertTrue(expected.getCause() instanceof InterruptedException);
+            }
+            finally
+            {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    @Test public void pauseWaitInterruptedBeforeFirstSleepPropagatesTheStop() throws Exception
+    {
+        Client client = mock(Client.class);
+        try (MockedStatic<Microbot> microbot = mockStatic(Microbot.class);
+             MockedStatic<ScriptPauseController> pause = mockStatic(ScriptPauseController.class))
+        {
+            microbot.when(Microbot::getClient).thenReturn(client);
+            pause.when(ScriptPauseController::awaitResume).thenAnswer(invocation ->
+            {
+                Thread.currentThread().interrupt();
+                return false;
+            });
+            try
+            {
+                Global.sleep(100);
+                fail("an interrupted pause wait must not return as a human takeover");
+            }
+            catch (ScriptInterruptedException expected)
+            {
+                assertTrue(Thread.currentThread().isInterrupted());
+            }
+            finally
+            {
+                Thread.interrupted();
+            }
         }
     }
 

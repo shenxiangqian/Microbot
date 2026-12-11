@@ -3,205 +3,207 @@ package net.runelite.client.plugins.microbot;
 import java.awt.Canvas;
 import java.awt.Component;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import javax.swing.SwingUtilities;
 import net.runelite.api.Client;
-import net.runelite.client.plugins.microbot.util.input.AwtEmitter;
+import net.runelite.client.input.KeyManager;
+import net.runelite.client.input.MouseManager;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.ClientUI;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** Manual input goes off while a script runs and comes back after, without overriding the user's own choice. */
+/** The manual input choice survives script starts, stops and pauses independently of script lifecycle. */
 public class InputSelectorScriptsTest
 {
-	private Component game;
-	private Object previous;
-	private Object previousClient;
-	private InputSelector selector;
+    private Component game;
+    private Canvas canvas;
+    private Object previousGame;
+    private Object previousClient;
+    private InputSelector selector;
+    private Fixture script;
 
-	@Before
-	public void before() throws Exception
-	{
-		assertFalse("fixture: a previous test left scripts paused", ScriptPauseController.isPaused());
-		game = new Canvas();
-		previous = swapGame(game);
-		// pausing releases held keys and buttons through the game client, and puts focus on its canvas
-		Client client = mock(Client.class);
-		when(client.getCanvas()).thenReturn(new Canvas());
-		previousClient = swapClient(client);
-		focusableBefore = focusableSetting().getBoolean(null);
-		selector = new InputSelector(mock(ClientToolbar.class));
-	}
+    @Before
+    public void before() throws Exception
+    {
+        ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
+        game = new Canvas();
+        canvas = new Canvas();
+        previousGame = swap(ClientUI.class, "client", game);
+        Client client = mock(Client.class);
+        when(client.getCanvas()).thenReturn(canvas);
+        previousClient = swap(Microbot.class, "client", client);
+        selector = new InputSelector(mock(ClientToolbar.class), mock(MouseManager.class), mock(KeyManager.class));
+        onEdt(selector::startUp);
+        script = new Fixture();
+    }
 
-	@After
-	public void after() throws Exception
-	{
-		if (ScriptPauseController.isPaused())
-		{
-			ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
-		}
-		swapGame(previous);
-		swapClient(previousClient);
-		AwtEmitter.setCanvasFocusable(focusableBefore);
-	}
+    @After
+    public void after() throws Exception
+    {
+        try
+        {
+            ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
+            if (script != null)
+            {
+                script.shutdown();
+                script.disposeForUnload();
+            }
+            if (selector != null)
+            {
+                onEdt(selector::shutDown);
+            }
+        }
+        finally
+        {
+            swap(ClientUI.class, "client", previousGame);
+            swap(Microbot.class, "client", previousClient);
+        }
+    }
 
-	private boolean focusableBefore;
+    @Test
+    public void startingAndStoppingAScriptKeepsInputEnabled() throws Exception
+    {
+        script.startAndAwait();
+        assertInputEnabled(true);
 
-	private static java.lang.reflect.Field focusableSetting() throws NoSuchFieldException
-	{
-		java.lang.reflect.Field field = AwtEmitter.class.getDeclaredField("focusableSetting");
-		field.setAccessible(true);
-		return field;
-	}
+        script.shutdown();
+        assertInputEnabled(true);
+    }
 
-	@Test
-	public void inputGoesOffWhenAScriptStartsAndComesBackWhenTheLastStops()
-	{
-		selector.scriptsRunning(true);
-		assertFalse(game.isEnabled());
+    @Test
+    public void inputTheUserTurnedOffStaysOffAcrossScriptRestarts() throws Exception
+    {
+        onEdt(selector::disableClick);
+        script.startAndAwait();
+        assertInputEnabled(false);
 
-		selector.scriptsRunning(true); // a second script starting changes nothing
-		selector.scriptsRunning(false);
-		assertTrue(game.isEnabled());
-	}
+        script.shutdown();
+        assertInputEnabled(false);
 
-	@Test
-	public void inputTheUserHadTurnedOffBeforehandStaysOff()
-	{
-		selector.disableClick();
+        script.startAndAwait();
+        assertInputEnabled(false);
+        script.shutdown();
+        assertInputEnabled(false);
+    }
 
-		selector.scriptsRunning(true);
-		selector.scriptsRunning(false);
+    @Test
+    public void theUsersLastChoiceDuringARunStandsAfterTheScriptStops() throws Exception
+    {
+        script.startAndAwait();
+        onEdt(selector::disableClick);
+        assertInputEnabled(false);
 
-		assertFalse(game.isEnabled());
-	}
+        onEdt(selector::enableClick);
+        script.shutdown();
+        assertInputEnabled(true);
+    }
 
-	@Test
-	public void theUsersOwnChoiceDuringARunStands()
-	{
-		selector.scriptsRunning(true);
-		selector.enableClick();
-		selector.disableClick();
-		selector.scriptsRunning(false);
-		assertFalse("the user turned input off last, so stopping must not turn it on", game.isEnabled());
+    @Test
+    public void pausingAndResumingDoesNotOverrideTheManualInputChoice() throws Exception
+    {
+        onEdt(selector::disableClick);
+        script.startAndAwait();
+        ScriptPauseController.setPaused(true).get(5, TimeUnit.SECONDS);
+        assertInputEnabled(false);
 
-		selector.scriptsRunning(true);
-		selector.enableClick();
-		selector.scriptsRunning(false);
-		assertTrue(game.isEnabled());
-	}
+        ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
+        assertInputEnabled(false);
+    }
 
-	@Test
-	public void aChangeThatHadToWaitIsRetriedByTheNextSyncAfterAResumeFromElsewhere() throws Exception
-	{
-		// paused and resumed without this selector's button: no transition of its own replays the waiting change
-		ScriptPauseController.setPaused(true).get(5, TimeUnit.SECONDS);
-		selector.scriptsRunning(true);
-		assertTrue("waits while paused", game.isEnabled());
+    @Test
+    public void aChoiceMadeWhilePausedSurvivesResumeAndScriptShutdown() throws Exception
+    {
+        onEdt(selector::disableClick);
+        ScriptPauseController.setPaused(true).get(5, TimeUnit.SECONDS);
+        script.startAndAwait();
+        onEdt(selector::enableClick);
+        assertInputEnabled(true);
 
-		ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
-		selector.scriptsRunning(true); // the periodic re-sync, same reading as before
-		assertFalse(game.isEnabled());
-	}
+        ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
+        script.shutdown();
+        assertInputEnabled(true);
+    }
 
-	@Test
-	public void aScriptStartedWhilePausedTurnsInputOffOnlyAfterTheResume() throws Exception
-	{
-		togglePause();
-		assertTrue("pausing hands input to the user", game.isEnabled());
+    @Test
+    public void inputCanBeDisabledWhilePausedAndStaysDisabledAfterResume() throws Exception
+    {
+        ScriptPauseController.setPaused(true).get(5, TimeUnit.SECONDS);
+        onEdt(selector::disableClick);
+        assertInputEnabled(false);
 
-		selector.scriptsRunning(true);
-		assertTrue("still the user's while paused", game.isEnabled());
+        ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
+        assertInputEnabled(false);
+    }
 
-		togglePause();
-		assertFalse(game.isEnabled());
-	}
+    @Test
+    public void stoppingAScriptWhilePausedDoesNotChangeTheManualChoice() throws Exception
+    {
+        script.startAndAwait();
+        onEdt(selector::disableClick);
+        ScriptPauseController.setPaused(true).get(5, TimeUnit.SECONDS);
+        script.shutdown();
+        assertInputEnabled(false);
 
-	@Test
-	public void aChoiceMadeWhilePausedCancelsTheWaitingChange() throws Exception
-	{
-		togglePause();
-		selector.scriptsRunning(true);
-		selector.disableClick();
-		selector.enableClick();
+        ScriptPauseController.setPaused(false).get(5, TimeUnit.SECONDS);
+        assertInputEnabled(false);
+    }
 
-		togglePause();
+    @Test
+    public void selectorShutdownRestoresInputWithoutResumingScripts() throws Exception
+    {
+        onEdt(selector::disableClick);
+        ScriptPauseController.setPaused(true).get(5, TimeUnit.SECONDS);
+        onEdt(selector::shutDown);
 
-		assertTrue("the user turned input on last, so the resume must not turn it off", game.isEnabled());
-	}
+        assertInputEnabled(true);
+        assertTrue(ScriptPauseController.isPaused());
+    }
 
-	@Test
-	public void aScriptThatStopsWhilePausedLeavesInputOnAfterTheResume() throws Exception
-	{
-		selector.scriptsRunning(true);
-		togglePause();
-		selector.scriptsRunning(false);
+    private void assertInputEnabled(boolean expected)
+    {
+        if (expected)
+        {
+            assertTrue(game.isEnabled());
+            assertTrue(canvas.isFocusable());
+        }
+        else
+        {
+            assertFalse(game.isEnabled());
+            assertFalse(canvas.isFocusable());
+        }
+    }
 
-		togglePause();
+    private static void onEdt(Runnable task) throws Exception
+    {
+        SwingUtilities.invokeAndWait(task);
+    }
 
-		assertTrue("no script is left, so input must not go back to off", game.isEnabled());
-	}
+    private static Object swap(Class<?> type, String name, Object value) throws Exception
+    {
+        Field field = type.getDeclaredField(name);
+        field.setAccessible(true);
+        Object old = field.get(null);
+        field.set(null, value);
+        return old;
+    }
 
-	/** Clicks the pause button and waits until the pause or resume has fully finished. */
-	private void togglePause() throws Exception
-	{
-		Method toggle = InputSelector.class.getDeclaredMethod("togglePause");
-		toggle.setAccessible(true);
-		Field pending = InputSelector.class.getDeclaredField("transitionPending");
-		pending.setAccessible(true);
-		SwingUtilities.invokeAndWait(() ->
-		{
-			try
-			{
-				toggle.invoke(selector);
-			}
-			catch (ReflectiveOperationException e)
-			{
-				throw new IllegalStateException(e);
-			}
-		});
-		long deadline = System.currentTimeMillis() + 5_000;
-		boolean[] busy = {true};
-		while (busy[0] && System.currentTimeMillis() < deadline)
-		{
-			Thread.sleep(10);
-			SwingUtilities.invokeAndWait(() ->
-			{
-				try
-				{
-					busy[0] = pending.getBoolean(selector);
-				}
-				catch (IllegalAccessException e)
-				{
-					throw new IllegalStateException(e);
-				}
-			});
-		}
-		assertFalse("the pause or resume did not finish", busy[0]);
-	}
-
-	private static Object swapClient(Object value) throws Exception
-	{
-		Field field = Microbot.class.getDeclaredField("client");
-		field.setAccessible(true);
-		Object old = field.get(null);
-		field.set(null, value);
-		return old;
-	}
-
-	private static Object swapGame(Object value) throws Exception
-	{
-		Field field = ClientUI.class.getDeclaredField("client");
-		field.setAccessible(true);
-		Object old = field.get(null);
-		field.set(null, value);
-		return old;
-	}
+    private static final class Fixture extends Script
+    {
+        void startAndAwait() throws InterruptedException
+        {
+            CountDownLatch started = new CountDownLatch(1);
+            mainScheduledFuture = scheduledExecutorService.scheduleWithFixedDelay(started::countDown,
+                0, 1, TimeUnit.SECONDS);
+            assertTrue("the script loop must start before observing its input state", started.await(5, TimeUnit.SECONDS));
+            assertTrue(isRunning());
+        }
+    }
 }

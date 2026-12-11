@@ -321,12 +321,12 @@ public class MicrobotPluginManager {
         String key = INSTALLED_VERSION_KEY_PREFIX + internalName;
         String value = configManager.getConfiguration(INSTALLED_VERSION_GROUP, key);
         if (Strings.isNullOrEmpty(value)) {
-            return Optional.empty();
+            return live.map(LivePluginManager.PluginEntry::getVersion).filter(version -> !Strings.isNullOrEmpty(version));
         }
 
         String[] parts = value.split(":", 2);
         if (parts.length < 2 || Strings.isNullOrEmpty(parts[0]) || Strings.isNullOrEmpty(parts[1])) {
-            return Optional.empty();
+            return live.map(LivePluginManager.PluginEntry::getVersion).filter(version -> !Strings.isNullOrEmpty(version));
         }
 
         return Optional.of(parts[0]);
@@ -757,7 +757,7 @@ public class MicrobotPluginManager {
                     + RuneLiteProperties.getMicrobotVersion() + ")";
         }
         if (descriptor.disable()) {
-            return "disabled upstream";
+            return "turned off by its author";
         }
 
         MicrobotPluginManifest manifest = manifestMap.get(internalName);
@@ -767,11 +767,11 @@ public class MicrobotPluginManager {
         MicrobotPluginHealth health = getPluginHealth(manifest, descriptor.version());
         String reason = health.getReason();
         if (manifest.isDisable()) {
-            return "disabled upstream" + (reason == null ? "" : ": " + reason);
+            return "turned off on the Microbot Hub" + (reason == null ? "" : ": " + reason);
         }
         if (!Strings.isNullOrEmpty(descriptor.version())
                 && (health.getState() == MicrobotPluginHealth.State.BROKEN || health.isAffected(descriptor.version()))) {
-            return "version " + descriptor.version() + " is confirmed broken upstream"
+            return "version " + descriptor.version() + " is confirmed broken"
                     + (reason == null ? "" : ": " + reason);
         }
         return null;
@@ -1615,14 +1615,18 @@ public class MicrobotPluginManager {
                 continue;
             }
 
-            if (pluginDescriptor.isExternal() && !Rs2UiHelper.isClientVersionCompatible(pluginDescriptor.minClientVersion())) {
-                log.error("Plugin {} requires client version {} or higher, but current version is {}. Skipping plugin loading.",
-                        clazz.getSimpleName(), pluginDescriptor.minClientVersion(), RuneLiteProperties.getMicrobotVersion());
-                continue;
-            }
-
-            if (pluginDescriptor.disable()) {
-                log.error("Plugin {} has been disabled upstream", clazz.getSimpleName());
+            if (pluginDescriptor.isExternal()) {
+                String blockReason = getLoadBlockReason(clazz.getSimpleName(), pluginDescriptor);
+                if (blockReason != null) {
+                    blockedPlugins.put(clazz.getSimpleName(), blockReason);
+                    StartupRecovery.pluginFailed(clazz.getSimpleName(), pluginDescriptor.version(),
+                            "compatibility check", blockReason);
+                    continue;
+                }
+                blockedPlugins.remove(clazz.getSimpleName());
+            } else if (pluginDescriptor.disable()) {
+                StartupRecovery.pluginFailed(clazz.getSimpleName(), pluginDescriptor.version(),
+                        "compatibility check", "turned off by its author");
                 continue;
             }
 
@@ -2512,7 +2516,9 @@ public class MicrobotPluginManager {
     }
 
     public Optional<String> getInstalledPluginVersion(String internalName) {
-        return lookupInstalledPluginVersion(internalName).map(InstalledPluginVersion::getVersion);
+        return livePlugins == null
+                ? lookupInstalledPluginVersion(internalName).map(InstalledPluginVersion::getVersion)
+                : installedVersion(internalName, livePlugins.getInstalledPlugins());
     }
 
     public Optional<OutdatedPluginUpdate> getOutdatedPluginUpdate(Plugin plugin) {

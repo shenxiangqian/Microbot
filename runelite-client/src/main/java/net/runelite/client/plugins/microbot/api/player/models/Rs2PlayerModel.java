@@ -79,16 +79,18 @@ public class Rs2PlayerModel extends Rs2ActorModel implements IEntity {
     public boolean hasLineOfSight() {
         if (player == null) return false;
 
-        final WorldPoint playerLoc = getWorldLocation();
-        if (playerLoc == null) return false;
+        return Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            final WorldPoint playerLoc = getWorldLocation();
+            if (playerLoc == null) return false;
 
-        final WorldPoint myLoc = new Rs2PlayerModel().getWorldLocation();
-        if (myLoc == null) return false;
+            final WorldPoint myLoc = new Rs2PlayerModel().getWorldLocation();
+            if (myLoc == null) return false;
 
-        if (playerLoc.equals(myLoc)) return true;
+            if (playerLoc.equals(myLoc)) return true;
 
-        final WorldView wv = Microbot.getClient().getTopLevelWorldView();
-        return wv != null && playerLoc.toWorldArea().hasLineOfSightTo(wv, myLoc);
+            final WorldView wv = Microbot.getClient().getTopLevelWorldView();
+            return wv != null && playerLoc.toWorldArea().hasLineOfSightTo(wv, myLoc);
+        }).orElse(false);
     }
 
     // Sailing stuff

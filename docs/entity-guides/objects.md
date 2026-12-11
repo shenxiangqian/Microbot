@@ -32,3 +32,13 @@ Check names against the game cache (or `observe --nearby` in the CLI) before har
 **Where this applies:** every `Rs2TileObjectModel.click` caller, including `Rs2GameObject` and the walker's route objects. Scene tile clicks use the same interface list through `Rs2WalkerMovement`.
 
 **Defensive check:** `Rs2UiHelperInterfaceClearanceTest`, `Rs2TileObjectModelInterfaceCoverTest` and `VirtualMouseRetargetTest`.
+
+## 3. Resolve composition transforms before leaving the client thread
+
+`ObjectComposition` is a live definition, even when it came from a client-thread lookup. Read its ID, impostor IDs and varbit/varplayer selectors and resolve the final ID inside the same `runOnClientThreadOptional` call. Return the numeric ID to a script instead of returning a composition and calling `getImpostor` later.
+
+**Why this matters:** `Rs2CompositionHelper` previously fetched a definition on the client thread and then read its transform metadata on the worker thread.
+
+**Where this applies:** `Rs2CompositionHelper.getRealObjectId` and `getRealObjectIdManual`.
+
+**Defensive check:** `ClientThreadGuardrailTest` covers composition transform and metadata access.

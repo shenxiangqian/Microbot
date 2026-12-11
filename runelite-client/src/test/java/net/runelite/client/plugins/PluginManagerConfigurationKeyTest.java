@@ -44,7 +44,7 @@ public class PluginManagerConfigurationKeyTest {
             values.put(call.getArgument(1), call.getArgument(2));
             return null;
         }).when(config).setConfiguration(anyString(), anyString(), anyString());
-        manager = new PluginManager(false, null, null, config, null, new PluginModuleFactory());
+        manager = new PluginManager(false, false, null, null, config, null, new PluginModuleFactory());
     }
 
     @After

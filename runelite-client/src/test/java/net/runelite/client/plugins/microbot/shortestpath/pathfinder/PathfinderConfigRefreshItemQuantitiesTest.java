@@ -39,6 +39,8 @@ public class PathfinderConfigRefreshItemQuantitiesTest {
     @Test
     public void refreshScratchFieldsArePublishedSafely() throws Exception {
         for (String name : new String[]{
+                "refreshAvailableItemIds",
+                "refreshBankItemIds",
                 "refreshAvailableItemQuantities",
                 "refreshAvailableRuneQuantities",
                 "refreshBoostedLevels",

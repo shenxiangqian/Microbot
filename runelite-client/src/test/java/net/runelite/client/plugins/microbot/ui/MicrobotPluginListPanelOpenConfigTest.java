@@ -25,8 +25,7 @@ public class MicrobotPluginListPanelOpenConfigTest {
                 mock(EventBus.class),
                 configPanelProvider,
                 localPluginsPanelProvider,
-                mock(MicrobotBugReporter.class),
-                mock(MicrobotPluginUsage.class));
+                mock(MicrobotBugReporter.class));
 
         panel.openConfigurationPanel(new MicrobotPluginConfigurationDescriptor(
                 "No Config", "Plugin without config", new String[0], null, null));

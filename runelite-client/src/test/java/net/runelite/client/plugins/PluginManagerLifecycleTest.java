@@ -55,12 +55,33 @@ public class PluginManagerLifecycleTest {
     }
 
     @Test
+    public void removedPluginCannotRestartFromAQueuedCallback() throws Exception {
+        PluginManager manager = manager();
+        LifecyclePlugin plugin = new LifecyclePlugin();
+        manager.add(plugin);
+
+        onEdt(() -> {
+            assertTrue(manager.startPlugin(plugin));
+            manager.setPluginUnloading(plugin, true);
+            assertTrue(manager.stopPlugin(plugin));
+            manager.remove(plugin);
+
+            assertFalse("A callback retaining the old instance cannot revive a removed plugin", manager.startPlugin(plugin));
+            assertFalse(manager.isActive(plugin));
+            assertEquals(1, plugin.starts);
+            return null;
+        });
+    }
+
+    @Test
     public void startsByStartPluginsAtLaunchAreNotUseButLaterStartsAre() throws Exception {
         List<Plugin> used = new java.util.ArrayList<>();
         MicrobotPluginUsage.setStartRecorder(used::add);
         try {
             PluginManager manager = manager();
             LifecyclePlugin plugin = new LifecyclePlugin();
+            // Launch also clears Guice's annotation cache through each registered plugin injector.
+            plugin.injector = Guice.createInjector();
             manager.add(plugin);
 
             manager.startPlugins();
@@ -127,7 +148,7 @@ public class PluginManagerLifecycleTest {
         try {
             EventBus eventBus = mock(EventBus.class);
             doThrow(new IllegalStateException("bad subscriber")).when(eventBus).register(any());
-            PluginManager manager = new PluginManager(false, eventBus, mock(Scheduler.class), mock(ConfigManager.class),
+            PluginManager manager = new PluginManager(false, false, eventBus, mock(Scheduler.class), mock(ConfigManager.class),
                 null, new PluginModuleFactory());
             manager.startPlugins();
             LifecyclePlugin plugin = new LifecyclePlugin();
@@ -292,7 +313,7 @@ public class PluginManagerLifecycleTest {
         EventBus eventBus = mock(EventBus.class);
         OverlayManager overlayManager = mock(OverlayManager.class);
         doThrow(new RuntimeException("overlay failure")).when(overlayManager).removeIf(any());
-        PluginManager manager = new PluginManager(false, eventBus, mock(Scheduler.class), mock(ConfigManager.class),
+        PluginManager manager = new PluginManager(false, false, eventBus, mock(Scheduler.class), mock(ConfigManager.class),
                 null, new PluginModuleFactory());
         manager.setOverlayManager(() -> overlayManager);
 
@@ -314,6 +335,7 @@ public class PluginManagerLifecycleTest {
         manager.add(failingStop);
         onEdt(() -> {
             assertTrue(manager.startPlugin(failingStop));
+            reset(eventBus);
             try {
                 manager.stopPlugin(failingStop);
                 fail("Shutdown should fail");
@@ -322,11 +344,14 @@ public class PluginManagerLifecycleTest {
             }
             return null;
         });
+        verify(eventBus).post(stopped.capture());
+        assertSame(failingStop, stopped.getValue().getPlugin());
+        assertFalse(stopped.getValue().isLoaded());
     }
 
     private static PluginManager manager() {
         Scheduler scheduler = mock(Scheduler.class);
-        return new PluginManager(false, mock(EventBus.class), scheduler, mock(ConfigManager.class),
+        return new PluginManager(false, false, mock(EventBus.class), scheduler, mock(ConfigManager.class),
             null, new PluginModuleFactory());
     }
 

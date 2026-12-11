@@ -6,7 +6,12 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.client.config.ConfigProfile;
+import net.runelite.client.plugins.microbot.Microbot;
+import net.runelite.client.plugins.microbot.util.security.HopBudget;
+import net.runelite.client.plugins.microbot.util.security.LoginLatch;
+import net.runelite.client.plugins.microbot.util.security.LoginLockout;
 import net.runelite.client.plugins.microbot.util.security.LoginManager;
+import net.runelite.client.plugins.microbot.util.security.LoginOutcome;
 import net.runelite.client.plugins.microbot.util.security.login.LoginResponseSnapshot;
 import net.runelite.client.plugins.microbot.util.security.login.Rs2LoginResponse;
 import net.runelite.client.plugins.microbot.util.security.login.Rs2LoginStatus;
@@ -15,12 +20,16 @@ import net.runelite.client.plugins.microbot.util.security.login.Rs2LoginStatusSo
 import java.io.IOException;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
-
-import static net.runelite.client.plugins.microbot.util.Global.sleepUntil;
+import java.util.function.BooleanSupplier;
 
 @Slf4j
 public class LoginHandler extends AgentHandler {
@@ -29,6 +38,7 @@ public class LoginHandler extends AgentHandler {
 	private static final int MAX_TIMEOUT_SECONDS = 120;
 	private static final int LOGIN_STABILIZATION_MS = 3000;
 	private static final int REPEATED_RESPONSE_GRACE_MS = 1500;
+	private static final long OBSERVATION_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
 
 	private final Client client;
 	private final Supplier<LoginResponseSnapshot> loginSnapshotSupplier;
@@ -74,6 +84,15 @@ public class LoginHandler extends AgentHandler {
 		result.put("gameState", gameState.name());
 		result.put("loginAttemptActive", LoginManager.isLoginAttemptActive());
 		putDetailedStatus(result, snapshot);
+		long loginCooldownMs = LoginLockout.getInstance().remainingMillis();
+		if (loginCooldownMs > 0) {
+			result.put("loginCooldownMs", loginCooldownMs);
+		}
+		HopBudget hopBudget = HopBudget.getInstance();
+		if (hopBudget.isEnabled()) {
+			result.put("hopsAvailable", hopBudget.available());
+			result.put("nextHopInMs", hopBudget.millisUntilHopAllowed());
+		}
 
 		if (snapshot.getStatus() == Rs2LoginStatus.LOGGED_IN) {
 			long durationMs = LoginManager.getLoginDuration().toMillis();
@@ -136,16 +155,45 @@ public class LoginHandler extends AgentHandler {
 			}
 		}
 
+		// Keep this request bound to the profile it read, even if another request switches it.
+		ConfigProfile profile = activeProfile();
+		String account = profile == null ? null : profile.getName();
+		long profileId = profile == null ? -1 : profile.getId();
+		Optional<LoginOutcome> latched = LoginLatch.get(account);
+		if (latched.isPresent()) {
+			sendLatched(exchange, latched.get());
+			return;
+		}
+
 		boolean loginInitiated;
 		try {
-			if (targetWorld > 0) {
-				loginInitiated = LoginManager.login(targetWorld);
-			} else {
-				loginInitiated = LoginManager.login();
-			}
+			loginInitiated = LoginManager.login(profile, targetWorld);
 		} catch (Exception e) {
 			log.error("Login attempt failed", e);
 			sendJson(exchange, 500, errorResponse("Login failed: " + e.getMessage()));
+			return;
+		}
+
+		LoginManager.Refusal refusal = loginInitiated ? null : LoginManager.lastRefusal();
+		if (refusal == LoginManager.Refusal.BUSY) {
+			sendJson(exchange, 409, errorResponse("Login attempt already in progress"));
+			return;
+		}
+		if (refusal == LoginManager.Refusal.INPUT_HELD) {
+			sendJson(exchange, 409, errorResponse("Scripts are paused or the mouse/keyboard is in use - login waits until they are free"));
+			return;
+		}
+		if (refusal == LoginManager.Refusal.PROFILE_CHANGED) {
+			sendProfileChanged(exchange);
+			return;
+		}
+		latched = LoginLatch.get(account);
+		if (refusal == LoginManager.Refusal.LATCHED && latched.isPresent()) {
+			sendLatched(exchange, latched.get());
+			return;
+		}
+		if (!loginInitiated && LoginLockout.getInstance().isActive()) {
+			sendLoginCooldown(exchange);
 			return;
 		}
 
@@ -168,7 +216,21 @@ public class LoginHandler extends AgentHandler {
 			return;
 		}
 
-		LoginResult loginResult = waitForLoginResult(timeoutSeconds, initialSnapshot);
+		LoginResult loginResult = waitForLoginResult(timeoutSeconds, account, profileId, initialSnapshot);
+		if (loginResult == PROFILE_CHANGED) {
+			sendProfileChanged(exchange);
+			return;
+		}
+		latched = LoginLatch.get(account);
+		if (!loginResult.success && latched.isPresent()) {
+			sendLatched(exchange, latched.get());
+			return;
+		}
+		if (!loginResult.success && LoginLockout.isLockoutLoginIndex(loginResult.snapshot.getLoginIndex())) {
+			LoginManager.checkLoginLockout();
+			sendLoginCooldown(exchange);
+			return;
+		}
 
 		Map<String, Object> result = new LinkedHashMap<>();
 		result.put("success", loginResult.success);
@@ -180,18 +242,80 @@ public class LoginHandler extends AgentHandler {
 		sendJson(exchange, loginResult.success ? 200 : 401, result);
 	}
 
-	private LoginResult waitForLoginResult(int timeoutSeconds, LoginResponseSnapshot initialSnapshot) {
-		long startedAt = System.currentTimeMillis();
+	private void sendLatched(HttpExchange exchange, LoginOutcome outcome) throws IOException {
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("success", false);
+		result.put("outcome", outcome.name());
+		result.put("message", "Automatic logins stopped for this profile: "
+			+ outcome.name().toLowerCase(Locale.ROOT).replace('_', ' ')
+			+ " - fix the account, then press Load profile in the Microbot profile panel");
+		putDetailedStatus(result, getLoginSnapshot());
+		result.putIfAbsent("loginError", outcome.name());
+		sendJson(exchange, 401, result);
+	}
+
+	private void sendProfileChanged(HttpExchange exchange) throws IOException {
+		sendJson(exchange, 409, errorResponse("The active profile changed while the login was waiting"));
+	}
+
+	private void sendLoginCooldown(HttpExchange exchange) throws IOException {
+		Map<String, Object> result = new LinkedHashMap<>();
+		String message = "Too many login attempts - login paused until the cooldown ends";
+		result.put("success", false);
+		result.put("message", message);
+		putDetailedStatus(result, withStatus(getLoginSnapshot(), Rs2LoginStatus.TOO_MANY_ATTEMPTS,
+			LoginLockout.LOGIN_INDEX_TOO_MANY_ATTEMPTS));
+		result.put("loginError", message);
+		result.put("loginCooldownMs", LoginLockout.getInstance().remainingMillis());
+		sendJson(exchange, 429, result);
+	}
+
+	private static ConfigProfile activeProfile() {
+		return Microbot.getConfigManager() != null ? LoginManager.getActiveProfile() : null;
+	}
+
+	LoginResult waitForLoginResult(int timeoutSeconds, String account, long profileId) {
+		return waitForLoginResult(timeoutSeconds, account, profileId, getLoginSnapshot());
+	}
+
+	private LoginResult waitForLoginResult(int timeoutSeconds, String account, long profileId,
+		LoginResponseSnapshot initialSnapshot) {
+		long startedAt = System.nanoTime();
 		AtomicBoolean sawProgress = new AtomicBoolean(false);
 		AtomicReference<Long> loggedInSince = new AtomicReference<>();
 		AtomicReference<LoginResult> outcome = new AtomicReference<>();
 		AtomicReference<LoginResponseSnapshot> latest = new AtomicReference<>(initialSnapshot);
+		AtomicLong expectedProfileId = new AtomicLong(profileId);
+		AtomicBoolean watchingAfterDrop = new AtomicBoolean(false);
 
 		sleepUntil(() -> {
 			LoginResponseSnapshot snapshot = getLoginSnapshot();
 			latest.set(snapshot);
 			Rs2LoginStatus status = snapshot.getStatus();
+			if (LoginLatch.get(account).isPresent()) {
+				outcome.set(LoginResult.fail("Automatic logins stopped for this profile", snapshot));
+				return true;
+			}
 
+			// A successful login may select its default profile. After a drop, bind the
+			// remaining wait to that profile so a different account cannot complete it.
+			if (status != Rs2LoginStatus.LOGGED_IN && loggedInSince.getAndSet(null) != null) {
+				ConfigProfile afterLogin = activeProfile();
+				expectedProfileId.set(afterLogin == null ? -1 : afterLogin.getId());
+				watchingAfterDrop.set(true);
+			} else if (status != Rs2LoginStatus.LOGGED_IN || watchingAfterDrop.get()) {
+				ConfigProfile active = activeProfile();
+				if (expectedProfileId.get() != (active == null ? -1 : active.getId())) {
+					outcome.set(PROFILE_CHANGED);
+					return true;
+				}
+			}
+
+			if (LoginLockout.isLockoutLoginIndex(snapshot.getLoginIndex())) {
+				outcome.set(LoginResult.fail("Login failed: " + describe(snapshot),
+					withStatus(snapshot, Rs2LoginStatus.TOO_MANY_ATTEMPTS)));
+				return true;
+			}
 			if (status == Rs2LoginStatus.CONNECTING_TO_SERVER) {
 				sawProgress.set(true);
 				loggedInSince.set(null);
@@ -200,8 +324,8 @@ public class LoginHandler extends AgentHandler {
 			if (status == Rs2LoginStatus.LOGGED_IN) {
 				sawProgress.set(true);
 				Long stableSince = loggedInSince.updateAndGet(value ->
-					value == null ? System.currentTimeMillis() : value);
-				if (System.currentTimeMillis() - stableSince >= LOGIN_STABILIZATION_MS) {
+					value == null ? System.nanoTime() : value);
+				if (System.nanoTime() - stableSince >= TimeUnit.MILLISECONDS.toNanos(LOGIN_STABILIZATION_MS)) {
 					outcome.set(LoginResult.ok("Login successful", snapshot));
 					return true;
 				}
@@ -212,7 +336,7 @@ public class LoginHandler extends AgentHandler {
 			if (status.isTerminal()
 				&& (sawProgress.get()
 					|| !sameResponse(initialSnapshot, snapshot)
-					|| System.currentTimeMillis() - startedAt >= REPEATED_RESPONSE_GRACE_MS)) {
+					|| System.nanoTime() - startedAt >= TimeUnit.MILLISECONDS.toNanos(REPEATED_RESPONSE_GRACE_MS))) {
 				outcome.set(LoginResult.fail("Login failed: " + describe(snapshot), snapshot));
 				return true;
 			}
@@ -229,6 +353,36 @@ public class LoginHandler extends AgentHandler {
 		return LoginResult.fail(
 			"Login timed out after " + timeoutSeconds + "s",
 			withStatus(latest.get(), Rs2LoginStatus.CONNECTION_TIMED_OUT));
+	}
+
+	/** Observe a submitted login on the HTTP worker, independently of script pauses and input ownership. */
+	boolean sleepUntil(BooleanSupplier condition, int timeoutMillis) {
+		if (client != null && client.isClientThread()) {
+			throw new IllegalStateException("Login result observation must run off the client thread");
+		}
+		long startedAt = System.nanoTime();
+		long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+		CountDownLatch delay = new CountDownLatch(1);
+		while (!Thread.currentThread().isInterrupted()) {
+			long remainingNanos = timeoutNanos - (System.nanoTime() - startedAt);
+			if (remainingNanos <= 0) {
+				return false;
+			}
+			if (condition.getAsBoolean()) {
+				return true;
+			}
+			remainingNanos = timeoutNanos - (System.nanoTime() - startedAt);
+			if (remainingNanos <= 0) {
+				return false;
+			}
+			try {
+				delay.await(Math.min(OBSERVATION_POLL_NANOS, remainingNanos), TimeUnit.NANOSECONDS);
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				return false;
+			}
+		}
+		return false;
 	}
 
 	private LoginResponseSnapshot getLoginSnapshot() {
@@ -249,10 +403,17 @@ public class LoginHandler extends AgentHandler {
 	private static LoginResponseSnapshot withStatus(
 		LoginResponseSnapshot snapshot,
 		Rs2LoginStatus status) {
+		return withStatus(snapshot, status, snapshot.getLoginIndex());
+	}
+
+	private static LoginResponseSnapshot withStatus(
+		LoginResponseSnapshot snapshot,
+		Rs2LoginStatus status,
+		int loginIndex) {
 		return new LoginResponseSnapshot(
 			status,
 			snapshot.getGameState(),
-			snapshot.getLoginIndex(),
+			loginIndex,
 			snapshot.getResponseLines(),
 			Rs2LoginStatusSource.FALLBACK,
 			Instant.now(),
@@ -281,7 +442,9 @@ public class LoginHandler extends AgentHandler {
 		}
 	}
 
-	private static class LoginResult {
+	static final LoginResult PROFILE_CHANGED = LoginResult.fail("The active profile changed", null);
+
+	static class LoginResult {
 		final boolean success;
 		final String message;
 		final LoginResponseSnapshot snapshot;

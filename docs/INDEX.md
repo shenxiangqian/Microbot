@@ -37,3 +37,4 @@ High-level docs should state stable intent, ownership, and links. Put changing A
 - [Release E2E Smoke Test](RELEASE_E2E.md)
 - [Entity Guides](entity-guides/README.md)
 - [Gallery](gallery.md)
+- [Microbot Rewards](rewards.md)

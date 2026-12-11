@@ -49,7 +49,9 @@ public class MicrobotPluginUsageTest
         write.getValue().run();
     }
 
-    private static final java.util.function.Predicate<String> WORTH = MicrobotPluginListPanel::worthReporting;
+    // healthChanges accepts a caller-owned policy; its persistence tests do not depend on a particular panel layout.
+    private static final java.util.function.Predicate<String> WORTH =
+        state -> "BROKEN".equals(state) || "UNVERIFIED".equals(state);
 
     private static Map<String, String> health(String... pairs)
     {

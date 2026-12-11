@@ -1291,12 +1291,19 @@ public class Rs2Npc {
      */
     public static Rs2NpcModel getNpcWithAction(String action) {
         return getNpcs()
-                .filter(value -> (value.getComposition() != null
-                        && value.getComposition().getActions() != null
-                        && Arrays.asList(value.getComposition().getActions()).contains(action))
-                        || (value.getComposition().transform() != null
-                        && value.getComposition().transform().getActions() != null
-                        && Arrays.asList(value.getComposition().transform().getActions()).contains(action)))
+                .filter(value -> Microbot.getClientThread().runOnClientThreadOptional(() -> {
+                    NPCComposition composition = value.getComposition();
+                    if (composition == null) {
+                        return false;
+                    }
+                    String[] actions = composition.getActions();
+                    if (actions != null && Arrays.asList(actions).contains(action)) {
+                        return true;
+                    }
+                    NPCComposition transformed = composition.transform();
+                    String[] transformedActions = transformed == null ? null : transformed.getActions();
+                    return transformedActions != null && Arrays.asList(transformedActions).contains(action);
+                }).orElse(false))
                 .findFirst()
                 .orElse(null);
     }

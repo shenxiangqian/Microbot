@@ -151,7 +151,6 @@ public class OfferAllFirstPluginTest
 		MenuEntry offerAll = mock(MenuEntry.class);
 		when(offerAll.getOption()).thenReturn("Offer All");
 		MenuEntry custom = mock(MenuEntry.class, RETURNS_SELF);
-		when(custom.getOption()).thenReturn("Deposit-150000");
 
 		MenuEntry[] beforeInjection = {offerAll, depositX, anchor};
 		MenuEntry[] afterInjection = {offerAll, depositX, custom, anchor};

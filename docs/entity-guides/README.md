@@ -84,3 +84,5 @@ Append a new numbered entry. Do **not** delete or rewrite existing entries unles
 Required-supply stops must suppress AutoLogin without blocking the next run: [items gotcha 15](items.md#15-suppress-autologin-only-for-confirmed-terminal-supply-stops).
 
 Minigame teleport dropdown clicks and teleport pricing: [movement gotcha 32](movement.md#32-click-a-dropdown-row-on-the-row-not-with-a-placeholder-rectangle) and [gotcha 33](movement.md#33-price-teleport-hops-the-same-way-in-bank-vs-direct-as-in-the-pathfinder).
+
+Live composition transforms and player line of sight stay on the client thread: [NPC/player gotcha 2](npcs.md#2-read-live-compositions-and-line-of-sight-on-the-client-thread) and [object gotcha 3](objects.md#3-resolve-composition-transforms-before-leaving-the-client-thread).

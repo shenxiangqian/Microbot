@@ -83,9 +83,13 @@ public class Global {
     /** Sliced so a takeover cuts the remainder short. Every fixed-sleep wrapper funnels here. */
     public static void sleep(int start) {
         if (Microbot.getClient().isClientThread()) return;
+        throwIfInterrupted();
         long remaining = start;
         while (remaining > 0) {
-            if (humanOwnsInput()) return;
+            if (humanOwnsInput()) {
+                throwIfInterrupted();
+                return;
+            }
             long slice = Math.min(remaining, SLEEP_SLICE_MS);
             try {
                 Thread.sleep(slice);
@@ -97,8 +101,17 @@ public class Global {
                 throw new ScriptInterruptedException(interrupted);
             }
             // A pause can begin during the last slice, including a short single-slice wait.
-            if (humanOwnsInput()) return;
+            if (humanOwnsInput()) {
+                throwIfInterrupted();
+                return;
+            }
             remaining -= slice;
+        }
+    }
+
+    private static void throwIfInterrupted() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new ScriptInterruptedException(new InterruptedException("Script wait interrupted"));
         }
     }
 

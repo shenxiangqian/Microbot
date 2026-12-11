@@ -28,10 +28,9 @@ import com.formdev.flatlaf.FlatClientProperties;
 import com.formdev.flatlaf.ui.FlatNativeWindowBorder;
 import com.formdev.flatlaf.util.SystemInfo;
 import com.google.common.base.Strings;
-import com.google.common.collect.Iterables;
 import com.google.inject.Inject;
+import ch.qos.logback.classic.LoggerContext;
 import lombok.Getter;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.Constants;
@@ -50,20 +49,18 @@ import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ClientShutdown;
 import net.runelite.client.events.ConfigChanged;
-import net.runelite.client.input.KeyListener;
 import net.runelite.client.input.MouseAdapter;
 import net.runelite.client.input.MouseListener;
 import net.runelite.client.input.MouseManager;
 import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.ui.laf.RuneLiteLAF;
 import net.runelite.client.ui.laf.RuneLiteRootPaneUI;
-import net.runelite.client.util.HotkeyListener;
 import net.runelite.client.util.ImageUtil;
 import net.runelite.client.util.LinkBrowser;
 import net.runelite.client.util.OSType;
-import net.runelite.client.util.SwingUtil;
 import net.runelite.client.util.WinUtil;
 import net.runelite.client.util.*;
+import org.slf4j.LoggerFactory;
 
 import javax.inject.Named;
 import javax.inject.Provider;
@@ -95,12 +92,9 @@ public class ClientUI
 	private static final String CONFIG_GROUP = "runelite";
 	private static final String CONFIG_CLIENT_BOUNDS = "clientBounds";
 	private static final String CONFIG_CLIENT_MAXIMIZED = "clientMaximized";
-	private static final String CONFIG_CLIENT_SIDEBAR_CLOSED = "clientSidebarClosed";
 	public static final BufferedImage ICON_128 = ImageUtil.loadImageResource(Microbot.class, "microbot_logo.png");
 	public static final BufferedImage ICON_16 = ImageUtil.loadImageResource(Microbot.class, "microbot_logo.png");
 	public static String proxyMessage = "";
-	@Getter
-	private TrayIcon trayIcon;
 
 	private final RuneLiteConfig config;
 	private final MouseManager mouseManager;
@@ -113,27 +107,27 @@ public class ClientUI
 	private final String title;
 	private final String windowTitleOverride;
 	private final boolean windowTitleOverridden;
-	private boolean windowTitleOverrideApplied;
+	private volatile boolean windowTitleOverrideApplied;
+	// defer construction until laf is set
+	private final Provider<Sidebar> sidebar;
+
+	@Getter
+	private TrayIcon trayIcon;
 
 	private final Rectangle sidebarButtonPosition = new Rectangle();
 	private BufferedImage sidebarOpenIcon;
 	private BufferedImage sidebarCloseIcon;
 
-	private JTabbedPane sidebar;
-	private final TreeSet<NavigationButton> sidebarEntries = new TreeSet<>(NavigationButton.COMPARATOR);
-	private final Deque<HistoryEntry> selectedTabHistory = new ArrayDeque<>();
-	private NavigationButton selectedTab;
-
-	private ClientToolbarPanel toolbarPanel;
+	private final Provider<ClientToolbarPanel> toolbarPanel;
 	private boolean withTitleBar;
 
 	@Getter
 	private static ContainableFrame frame;
 	private JPanel content;
 	private ClientPanel clientPanel;
-	private JButton sidebarNavBtn;
 	private Dimension lastClientSize;
 	private Cursor defaultCursor;
+	private RuneLiteConfig.SidebarSide sidebarSide = RuneLiteConfig.SidebarSide.RIGHT;
 
 	private String lastNormalBounds;
 	private final Timer normalBoundsTimer;
@@ -148,22 +142,14 @@ public class ClientUI
 	@SuppressWarnings("PMD.ImmutableField")
 	private int recommendedMemoryLimit = 512;
 
-	private List<KeyListener> keyListeners;
-
 	private LogConsolePanel consolePanel;
+	private ConsoleLogAppender consoleLogAppender;
 	private PrintStream consolePrintStream;
 	private JButton consoleToggleButton;
 	private BufferedImage consoleIconOpen;
 	private BufferedImage consoleIconClosed;
 	private JDialog consoleDialog;
 	private boolean consoleVisible;
-
-	@RequiredArgsConstructor
-	private static class HistoryEntry
-	{
-		private final boolean sidebarOpen;
-		private final NavigationButton navBtn;
-	}
 
 	@Inject
 	private ClientUI(
@@ -175,7 +161,9 @@ public class ClientUI
 		EventBus eventBus,
 		@Named("safeMode") boolean safeMode,
 		@Named("runelite.title") String title,
-		@Named("windowTitleOverride") String windowTitleOverride
+		@Named("windowTitleOverride") String windowTitleOverride,
+		Provider<Sidebar> sidebar,
+		Provider<ClientToolbarPanel> toolbarPanel
 	)
 	{
 		this.config = config;
@@ -185,9 +173,11 @@ public class ClientUI
 		this.clientThreadProvider = clientThreadProvider;
 		this.eventBus = eventBus;
 		this.safeMode = safeMode;
+		this.title = title + (safeMode ? " (safe mode)" : "");
 		this.windowTitleOverride = windowTitleOverride;
 		this.windowTitleOverridden = !Strings.isNullOrEmpty(windowTitleOverride);
-		this.title = title + (safeMode ? " (safe mode)" : "");
+		this.sidebar = sidebar;
+		this.toolbarPanel = toolbarPanel;
 
 		normalBoundsTimer = new Timer(250, _ev -> setLastNormalBounds());
 		normalBoundsTimer.setRepeats(false);
@@ -196,63 +186,27 @@ public class ClientUI
 	@Subscribe
 	private void onConfigChanged(ConfigChanged event)
 	{
-		if (!event.getGroup().equals(CONFIG_GROUP) ||
-			event.getKey().equals(CONFIG_CLIENT_MAXIMIZED) ||
-			event.getKey().equals(CONFIG_CLIENT_BOUNDS))
+		if (!event.getGroup().equals(CONFIG_GROUP))
 		{
 			return;
 		}
 
-		SwingUtilities.invokeLater(() -> updateFrameConfig(event.getKey().equals("lockWindowSize")));
-	}
-
-	void addNavigation(NavigationButton navBtn)
-	{
-		if (navBtn.getPanel() == null)
+		var key = event.getKey();
+		switch (key)
 		{
-			toolbarPanel.add(navBtn, true);
-			return;
+			case RuneLiteConfig.SIDEBAR_SIDE:
+				SwingUtilities.invokeLater(this::updateSidebar);
+				break;
+			case RuneLiteConfig.GAME_SIZE:
+			case RuneLiteConfig.LOCK_WINDOW_SIZE:
+			case RuneLiteConfig.CONTAIN_IN_SCREEN:
+			case RuneLiteConfig.REMEMBER_SCREEN_BOUNDS:
+			case RuneLiteConfig.WINDOW_OPACITY:
+			case RuneLiteConfig.GAME_ALWAYS_ON_TOP:
+			case RuneLiteConfig.USERNAME_IN_TITLE:
+				SwingUtilities.invokeLater(() -> updateFrameConfig(key.equals(RuneLiteConfig.LOCK_WINDOW_SIZE)));
+				break;
 		}
-
-		if (!sidebarEntries.add(navBtn))
-		{
-			return;
-		}
-
-		final int TAB_SIZE = 16;
-		Icon icon = new ImageIcon(ImageUtil.resizeImage(navBtn.getIcon(), TAB_SIZE, TAB_SIZE));
-
-		sidebar.insertTab(null, icon, navBtn.getPanel().getWrappedPanel(), navBtn.getTooltip(),
-			sidebarEntries.headSet(navBtn).size());
-		// insertTab changes the selected index when the first tab is inserted, avoid this
-		if (sidebar.getTabCount() == 1)
-		{
-			sidebar.setSelectedIndex(-1);
-		}
-	}
-
-	void removeNavigation(NavigationButton navBtn)
-	{
-		if (navBtn.getPanel() == null)
-		{
-			toolbarPanel.remove(navBtn);
-		}
-		else
-		{
-			boolean closingOpenTab = !selectedTabHistory.isEmpty() && selectedTabHistory.getLast().navBtn == navBtn;
-			selectedTabHistory.removeIf(it -> it.navBtn == navBtn);
-			sidebar.remove(navBtn.getPanel().getWrappedPanel());
-			if (closingOpenTab)
-			{
-				HistoryEntry entry = selectedTabHistory.isEmpty()
-					? new HistoryEntry(true, null)
-					: selectedTabHistory.removeLast();
-
-				openPanel(entry.navBtn, entry.sidebarOpen);
-			}
-		}
-
-		sidebarEntries.remove(navBtn);
 	}
 
 	@Subscribe
@@ -310,7 +264,18 @@ public class ClientUI
 
 			if (OSType.getOSType() == OSType.MacOS)
 			{
-				OSXFullScreenAdapter.install(frame);
+				try
+				{
+					OSXFullScreenAdapter.install(frame);
+				}
+				catch (IllegalAccessError e)
+				{
+					// Only happens when launched without the eawt exports (e.g. an IDE run config).
+					// The adapter just syncs the extended state on fullscreen toggle.
+					log.warn("macOS fullscreen listener unavailable, add to the VM options: " +
+						"--add-exports=java.desktop/com.apple.eawt=ALL-UNNAMED " +
+						"--add-exports=java.desktop/com.apple.eawt.event=ALL-UNNAMED");
+				}
 			}
 
 			final Client apiClient = (Client) this.client;
@@ -386,124 +351,9 @@ public class ClientUI
 			initializeConsoleLogging();
 			content.add(clientPanel);
 
-			sidebar = new JTabbedPane(JTabbedPane.RIGHT);
-			sidebar.setBackground(ClientTheme.sidebarColor());
-			sidebar.setOpaque(true);
-			sidebar.putClientProperty(FlatClientProperties.STYLE, "tabInsets: 2,5,2,5; variableSize: true; deselectable: true; tabHeight: 26");
-			sidebar.setSelectedIndex(-1);
-			sidebar.addChangeListener(ev ->
-			{
-				NavigationButton oldSelectedTab = selectedTab;
-				NavigationButton newSelectedTab;
-
-				int index = sidebar.getSelectedIndex();
-				if (index < 0)
-				{
-					newSelectedTab = null;
-				}
-				else
-				{
-					// maybe just include a map component -> navbtn?
-					newSelectedTab = Iterables.get(sidebarEntries, index);
-				}
-
-				if (oldSelectedTab == newSelectedTab)
-				{
-					return;
-				}
-
-				selectedTab = newSelectedTab;
-
-				if (sidebar.isVisible())
-				{
-					pushHistory();
-
-					if (oldSelectedTab != null)
-					{
-						SwingUtil.deactivate(oldSelectedTab.getPanel());
-					}
-					if (newSelectedTab != null)
-					{
-						SwingUtil.activate(newSelectedTab.getPanel());
-					}
-
-					if (newSelectedTab == null)
-					{
-						giveClientFocus();
-					}
-				}
-			});
-			sidebar.addMouseListener(new java.awt.event.MouseAdapter()
-			{
-				@Override
-				public void mouseClicked(MouseEvent e)
-				{
-					if (e.getButton() == MouseEvent.BUTTON3)
-					{
-						int index = 0;
-						for (var navBtn : sidebarEntries)
-						{
-							Rectangle bounds = sidebar.getBoundsAt(index++);
-							if (bounds != null && bounds.contains(e.getX(), e.getY()))
-							{
-								if (navBtn.getPopup() != null)
-								{
-									var menu = new JPopupMenu();
-									navBtn.getPopup().forEach((name, cb) ->
-									{
-										var menuItem = new JMenuItem(name);
-										menuItem.addActionListener(ev -> cb.run());
-										menu.add(menuItem);
-									});
-									menu.show(sidebar, e.getX(), e.getY());
-								}
-								return;
-							}
-						}
-					}
-				}
-			});
-
-			content.add(sidebar);
+			content.add(sidebar.get());
 
 			frame.setContentPane(content);
-
-			// Add key listener
-			keyListeners = List.of(
-				new HotkeyListener(config::sidebarToggleKey)
-				{
-					@Override
-					public void hotkeyPressed()
-					{
-						toggleSidebar();
-					}
-				},
-				new HotkeyListener(config::panelToggleKey)
-				{
-					@Override
-					public void hotkeyPressed()
-					{
-						togglePluginPanel();
-					}
-				});
-			KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(this::dispatchWindowKeyEvent);
-
-			frame.addWindowFocusListener(new WindowFocusListener()
-			{
-				@Override
-				public void windowGainedFocus(WindowEvent e)
-				{
-				}
-
-				@Override
-				public void windowLostFocus(WindowEvent e)
-				{
-					for (KeyListener keyListener : keyListeners)
-					{
-						keyListener.focusLost();
-					}
-				}
-			});
 
 			// Add mouse listener
 			final MouseListener mouseListener = new MouseAdapter()
@@ -513,7 +363,7 @@ public class ClientUI
 				{
 					if (SwingUtilities.isLeftMouseButton(mouseEvent) && sidebarButtonPosition.contains(mouseEvent.getPoint()))
 					{
-						SwingUtilities.invokeLater(ClientUI.this::toggleSidebar);
+						SwingUtilities.invokeLater(sidebar.get()::toggleSidebar);
 						mouseEvent.consume();
 					}
 
@@ -524,10 +374,10 @@ public class ClientUI
 
 			// Decorate window with custom chrome and titlebar if needed
 			withTitleBar = config.enableCustomChrome();
-			toolbarPanel = new ClientToolbarPanel(!withTitleBar);
+			toolbarPanel.get().setInSidebar(!withTitleBar);
 			consoleIconClosed = createConsoleIcon(false);
 			consoleIconOpen = createConsoleIcon(true);
-			consoleToggleButton = toolbarPanel.add(
+			consoleToggleButton = toolbarPanel.get().add(
 				NavigationButton.builder()
 					.priority(95)
 					.icon(consoleIconClosed)
@@ -537,14 +387,11 @@ public class ClientUI
 					.build(), false);
 			updateConsoleToggleButton();
 
-			sidebarOpenIcon = ImageUtil.loadImageResource(ClientUI.class, withTitleBar ? "open.png" : "open_rs.png");
-			sidebarCloseIcon = ImageUtil.flipImage(sidebarOpenIcon, true, false);
-
 			if (withTitleBar)
 			{
 				JMenuBar menuBar = new JMenuBar();
 				menuBar.add(Box.createGlue());
-				menuBar.add(toolbarPanel);
+				menuBar.add(toolbarPanel.get());
 				frame.setJMenuBar(menuBar);
 
 				JRootPane rp = frame.getRootPane();
@@ -588,30 +435,18 @@ public class ClientUI
 
 				frame.addWindowStateListener(_ev -> applyCustomChromeBorder());
 				applyCustomChromeBorder();
-
-				sidebarNavBtn = toolbarPanel.add(NavigationButton
-					.builder()
-					.priority(100)
-					.icon(sidebarCloseIcon)
-					.tooltip("Close sidebar")
-					.onClick(this::toggleSidebar)
-					.build(), false);
 			}
 			else
 			{
-				sidebar.putClientProperty(
-					FlatClientProperties.TABBED_PANE_TRAILING_COMPONENT,
-					toolbarPanel.createSidebarPanel());
+				sidebarOpenIcon = ImageUtil.loadImageResource(ClientUI.class, "open_rs.png");
+				sidebarCloseIcon = ImageUtil.flipImage(sidebarOpenIcon, true, false);
 			}
 
 			// Update config
 			updateFrameConfig(false);
 
-			// Close sidebar if the config closed state is set
-			if (configManager.getConfiguration(CONFIG_GROUP, CONFIG_CLIENT_SIDEBAR_CLOSED, Boolean.class) == Boolean.TRUE)
-			{
-				toggleSidebar(false, true);
-			}
+			sidebar.get().init(withTitleBar);
+			updateSidebar();
 		});
 	}
 
@@ -620,6 +455,12 @@ public class ClientUI
 		content.setBorder((frame.getExtendedState() & Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
 			? null
 			: new MatteBorder(4, 4, 4, 4, ClientTheme.sidebarColor()));
+	}
+
+	private void updateSidebar()
+	{
+		sidebarSide = config.sidebarSide();
+		sidebar.get().setSide(sidebarSide);
 	}
 
 	public void show()
@@ -678,13 +519,9 @@ public class ClientUI
 
 			// Show frame
 			frame.setVisible(true);
-			// 不在这里直接 setTitle：游戏可能尚未加载成功（或加载失败）。
-			// 改为在 clientThread 上轮询，等到 GameState.LOGGED_IN 后再应用 --index 自定义标题；
-			// 若超时（默认 60 秒）还未进入 LOGGED_IN，则放弃，保持默认标题。
 			if (windowTitleOverridden)
 			{
-				log.warn("setting window tile");
-				scheduleWindowTitleOnLoggedIn();
+				scheduleWindowTitleAfterEngineStart();
 			}
 			// On macos setResizable needs to be called after setVisible
 			frame.setResizable(!config.lockWindowSize());
@@ -694,6 +531,7 @@ public class ClientUI
 			frame.revalidateMinimumSize();
 			// this must run after the native window border is installed on the window
 			frame.updateContainsInScreen();
+			sidebar.get().finishTabRestore();
 		});
 
 		// Show out of date dialog if needed
@@ -730,80 +568,33 @@ public class ClientUI
 		}
 	}
 
-	/**
-	 * 等游戏成功加载（GameState.LOGGED_IN）后再应用 --index 自定义窗口标题。
-	 * 若超时（默认 60 秒）仍未进入 LOGGED_IN，则放弃并保持默认标题。
-	 * 该方法必须在 show() 中 frame.setVisible(true) 之后调用一次。
-	 */
-	private void scheduleWindowTitleOnLoggedIn()
+	/** Apply --index only once the game engine has started, without blocking the client thread. */
+	private void scheduleWindowTitleAfterEngineStart()
 	{
-		final long startTime = System.currentTimeMillis();
-		final long TIMEOUT_MS = 60_000L;
-
+		final long startedAt = System.nanoTime();
+		final long timeoutNanos = Duration.ofSeconds(60).toNanos();
 		clientThreadProvider.get().invokeLater(() ->
 		{
-			// 已经应用过则停止轮询
-			if (windowTitleOverrideApplied)
+			if (windowTitleOverrideApplied || System.nanoTime() - startedAt > timeoutNanos)
 			{
 				return true;
 			}
-			// 超时则放弃，保持默认标题
-			if (System.currentTimeMillis() - startTime > TIMEOUT_MS)
-			{
-				log.debug("Timed out waiting for game engine to start; keeping default window title");
-				return true;
-			}
-			// client 字段类型为 Component，需强转为 Client 才能调用 getGameState()
-			// 引擎活着就算加载成功：UNKNOWN/STARTING 表示引擎尚未启动，继续等待；
-			// 其他状态（LOGIN_SCREEN 及之后）都认为加载成功，可以应用自定义标题。
 			final Client gameClient = (Client) client;
-			if (gameClient == null || gameClient.getGameState() == GameState.UNKNOWN || gameClient.getGameState() == GameState.STARTING)
+			if (gameClient == null || gameClient.getGameState() == GameState.UNKNOWN
+				|| gameClient.getGameState() == GameState.STARTING)
 			{
-				return false; // 引擎还没启动，下一 tick 再试
+				return false;
 			}
-			// 切回 EDT 线程设置窗口标题（setTitle 是 Swing 调用）
 			SwingUtilities.invokeLater(() ->
 			{
 				if (!windowTitleOverrideApplied)
 				{
 					windowTitleOverrideApplied = true;
 					frame.setTitle(windowTitleOverride);
-					log.debug("Applied window title override after game engine loaded: {}", windowTitleOverride);
 				}
 			});
 			return true;
 		});
-	}
-
-	private boolean dispatchWindowKeyEvent(KeyEvent ev)
-	{
-		if (!frame.isFocused())
-		{
-			return false;
-		}
-
-		for (var listener : keyListeners)
-		{
-			switch (ev.getID())
-			{
-				case KeyEvent.KEY_TYPED:
-					listener.keyTyped(ev);
-					break;
-				case KeyEvent.KEY_PRESSED:
-					listener.keyPressed(ev);
-					break;
-				case KeyEvent.KEY_RELEASED:
-					listener.keyReleased(ev);
-					break;
-			}
-
-			if (ev.isConsumed())
-			{
-				return true;
-			}
-		}
-
-		return false;
 	}
 
 	private void logGraphicsEnvironment()
@@ -1079,7 +870,7 @@ public class ClientUI
 			? logoutButton.getHeight() + logoutButton.getRelativeY()
 			: 5;
 
-		final BufferedImage image = sidebar.isVisible() ? sidebarCloseIcon : sidebarOpenIcon;
+		final BufferedImage image = sidebar.get().isVisible() ? sidebarCloseIcon : sidebarOpenIcon;
 
 		final Rectangle sidebarButtonRange = new Rectangle(x - 15, 0, image.getWidth() + 25, client.getRealDimensions().height);
 		final Point mousePosition = new Point(
@@ -1098,195 +889,6 @@ public class ClientUI
 	public GraphicsConfiguration getGraphicsConfiguration()
 	{
 		return frame.getGraphicsConfiguration();
-	}
-
-	void openPanel(NavigationButton navBtn, boolean showSidebar)
-	{
-		if (navBtn != null && !sidebarEntries.contains(navBtn))
-		{
-			return;
-		}
-
-		int index = navBtn == null ? -1 : sidebarEntries.headSet(navBtn).size();
-		sidebar.setSelectedIndex(index);
-
-		toggleSidebar(showSidebar, false);
-
-		pushHistory();
-	}
-
-	NavigationButton findSidebarNavigation(String tooltip)
-	{
-		return sidebarEntries.stream()
-			.filter(navBtn -> tooltip.equals(navBtn.getTooltip()))
-			.findFirst()
-			.orElse(null);
-	}
-
-	Rectangle getNavigationBounds(NavigationButton navBtn)
-	{
-		if (navBtn == null)
-		{
-			return null;
-		}
-		if (navBtn.getPanel() == null)
-		{
-			return toolbarPanel == null ? null : screenBounds(toolbarPanel.get(navBtn));
-		}
-		if (sidebar == null || !sidebar.isShowing() || !sidebarEntries.contains(navBtn))
-		{
-			return null;
-		}
-		int index = sidebarEntries.headSet(navBtn).size();
-		if (index >= sidebar.getTabCount())
-		{
-			return null;
-		}
-		Rectangle bounds = sidebar.getBoundsAt(index);
-		if (bounds == null || bounds.isEmpty())
-		{
-			return null;
-		}
-		Point origin = sidebar.getLocationOnScreen();
-		Rectangle result = new Rectangle(bounds);
-		result.translate(origin.x, origin.y);
-		return result;
-	}
-
-	Rectangle getSidebarBounds()
-	{
-		return sidebar == null ? null : screenBounds(sidebar);
-	}
-
-	Rectangle getSidebarTabsBounds()
-	{
-		if (sidebar == null || !sidebar.isShowing())
-		{
-			return null;
-		}
-		Rectangle union = null;
-		for (int i = 0; i < sidebar.getTabCount(); i++)
-		{
-			Rectangle bounds = sidebar.getBoundsAt(i);
-			if (bounds != null && !bounds.isEmpty())
-			{
-				union = union == null ? new Rectangle(bounds) : union.union(bounds);
-			}
-		}
-		if (union == null)
-		{
-			return null;
-		}
-		union = union.intersection(new Rectangle(0, 0, sidebar.getWidth(), sidebar.getHeight()));
-		if (union.isEmpty())
-		{
-			return null;
-		}
-		Point origin = sidebar.getLocationOnScreen();
-		union.translate(origin.x, origin.y);
-		return union;
-	}
-
-	boolean isSidebarOpen()
-	{
-		return sidebar != null && sidebar.isVisible();
-	}
-
-	boolean isPanelOpen(NavigationButton navBtn)
-	{
-		return isSidebarOpen() && navBtn != null && selectedTab == navBtn;
-	}
-
-	private static Rectangle screenBounds(Component component)
-	{
-		if (component == null || !component.isShowing())
-		{
-			return null;
-		}
-		return new Rectangle(component.getLocationOnScreen(), component.getSize());
-	}
-
-	private void toggleSidebar()
-	{
-		toggleSidebar(!sidebar.isVisible(), true);
-	}
-
-	private void toggleSidebar(boolean open, boolean pushHistory)
-	{
-		if (sidebar.isVisible() == open)
-		{
-			return;
-		}
-
-		if (open)
-		{
-			configManager.unsetConfiguration(CONFIG_GROUP, CONFIG_CLIENT_SIDEBAR_CLOSED);
-		}
-		else
-		{
-			configManager.setConfiguration(CONFIG_GROUP, CONFIG_CLIENT_SIDEBAR_CLOSED, true);
-		}
-
-		sidebar.setVisible(open);
-		content.revalidate();
-
-		if (pushHistory)
-		{
-			pushHistory();
-		}
-
-		if (selectedTab != null)
-		{
-			if (open)
-			{
-				SwingUtil.activate(selectedTab.getPanel());
-			}
-			else
-			{
-				SwingUtil.deactivate(selectedTab.getPanel());
-			}
-		}
-
-		if (!open)
-		{
-			giveClientFocus();
-		}
-
-		if (sidebarNavBtn != null)
-		{
-			sidebarNavBtn.setIcon(new ImageIcon(open ? sidebarCloseIcon : sidebarOpenIcon));
-			sidebarNavBtn.setToolTipText(open ? "Close sidebar" : "Open sidebar");
-		}
-	}
-
-	private void togglePluginPanel()
-	{
-		if (!sidebar.isVisible() || sidebar.getSelectedIndex() < 0)
-		{
-			toggleSidebar(true, false);
-
-			NavigationButton open = null;
-			while (!selectedTabHistory.isEmpty())
-			{
-				HistoryEntry historyEntry = selectedTabHistory.removeLast();
-				if (historyEntry.navBtn != null)
-				{
-					open = historyEntry.navBtn;
-					break;
-				}
-			}
-
-			if (open == null)
-			{
-				open = sidebarEntries.first();
-			}
-
-			openPanel(open, true);
-		}
-		else
-		{
-			sidebar.setSelectedIndex(-1);
-		}
 	}
 
 	private void toggleConsole()
@@ -1325,7 +927,6 @@ public class ClientUI
 		{
 			return;
 		}
-
 		consoleDialog = new JDialog(frame, "Client Console", Dialog.ModalityType.MODELESS);
 		consoleDialog.setDefaultCloseOperation(WindowConstants.HIDE_ON_CLOSE);
 		consoleDialog.setContentPane(consolePanel);
@@ -1357,7 +958,7 @@ public class ClientUI
 
 	private void initializeConsoleLogging()
 	{
-		if (consolePanel == null || consolePrintStream != null)
+		if (consolePanel == null || consoleLogAppender != null)
 		{
 			return;
 		}
@@ -1376,6 +977,9 @@ public class ClientUI
 		}
 
 		System.setOut(consolePrintStream);
+
+		LoggerContext loggerContext = (LoggerContext) LoggerFactory.getILoggerFactory();
+		consoleLogAppender = ConsoleLogAppender.install(loggerContext, originalOut, consolePanel::append);
 	}
 
 	private BufferedImage createConsoleIcon(boolean active)
@@ -1392,23 +996,6 @@ public class ClientUI
 		graphics.drawLine(3, 10, 9, 10);
 		graphics.dispose();
 		return icon;
-	}
-
-	private void pushHistory()
-	{
-		selectedTabHistory.addLast(new HistoryEntry(sidebar.isVisible(), selectedTab));
-
-		// we keep multiple history entries so you can open a panel, close it, open another, *remove* it, then resume the first open panel
-		if (selectedTabHistory.size() > 4)
-		{
-			HistoryEntry ent = selectedTabHistory.removeFirst();
-			// Try to always keep a panel in the history
-			if (ent.navBtn != null && selectedTabHistory.stream().noneMatch(it -> it.navBtn != null))
-			{
-				selectedTabHistory.removeFirst();
-				selectedTabHistory.addFirst(ent);
-			}
-		}
 	}
 
 	private void giveClientFocus()
@@ -1793,15 +1380,23 @@ public class ClientUI
 			content.setPreferredSize(content.getSize());
 			previousContentWidth = width;
 
-			client.setBounds(insets.left, insets.top, clientWidth, innerHeight);
-			sidebar.setBounds(insets.left + clientWidth, insets.top, sidebarWidth, innerHeight);
+			if (sidebarSide == RuneLiteConfig.SidebarSide.LEFT)
+			{
+				sidebar.setBounds(insets.left, insets.top, sidebarWidth, innerHeight);
+				client.setBounds(insets.left + sidebarWidth, insets.top, clientWidth, innerHeight);
+			}
+			else
+			{
+				client.setBounds(insets.left, insets.top, clientWidth, innerHeight);
+				sidebar.setBounds(insets.left + clientWidth, insets.top, sidebarWidth, innerHeight);
+			}
 
 			Rectangle oldBounds = frame.getBounds();
 			frame.revalidateMinimumSize();
 			if ((OSType.getOSType() != OSType.Windows || (changed & Frame.MAXIMIZED_BOTH) == 0)
 				&& !frame.getPreferredSize().equals(oldBounds.getSize()))
 			{
-				frame.containedSetSize(frame.getPreferredSize(), oldBounds);
+				frame.containedSetSize(frame.getPreferredSize(), oldBounds, sidebarSide == RuneLiteConfig.SidebarSide.LEFT);
 				if (!doingLayout)
 				{
 					try

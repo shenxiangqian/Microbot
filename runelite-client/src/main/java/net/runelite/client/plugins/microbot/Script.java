@@ -14,6 +14,7 @@ import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.plugins.microbot.util.Global;
 import net.runelite.client.plugins.microbot.agentserver.handler.ScriptHeartbeatRegistry;
 import net.runelite.client.plugins.microbot.diagnostics.FlightRecorder;
+import net.runelite.client.plugins.microbot.externalplugins.PluginResources;
 import net.runelite.client.plugins.microbot.util.antiban.SessionFatigue;
 import net.runelite.client.plugins.microbot.util.input.InputArbiter;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
@@ -138,6 +139,7 @@ public abstract class Script extends Global implements IScript {
     private boolean heartbeatRecorded;
 
     protected Script() {
+        PluginResources.registerScript(this);
         ScriptLifecycleRegistry.register(this);
     }
 
@@ -192,7 +194,7 @@ public abstract class Script extends Global implements IScript {
      * Indicates whether the main scheduled script loop is still active.
      */
     public boolean isRunning() {
-        return mainScheduledFuture != null && !mainScheduledFuture.isDone();
+        return !disposed && mainScheduledFuture != null && !mainScheduledFuture.isDone();
     }
 
     /** Permanently dispose this instance after its plugin has stopped. */
@@ -316,6 +318,9 @@ public abstract class Script extends Global implements IScript {
      * Normal plugin disable/enable cycles must continue to use {@link #shutdown()}.
      */
     final boolean disposeForClassLoaderUnload(long timeoutMillis) {
+        synchronized (lifecycleLock) {
+            disposed = true;
+        }
         ScriptHeartbeatRegistry.remove(this.getClass().getName());
         try {
             shutdown();
@@ -349,7 +354,17 @@ public abstract class Script extends Global implements IScript {
      * {@link Microbot#runEnergyThreshold} and no blocking interface is open (see {@link #isBlockingInterfaceOpen()}).
      */
     public boolean run() {
-        ScriptHeartbeatRegistry.recordHeartbeat(this.getClass().getName());
+        synchronized (lifecycleLock) {
+            if (disposed || Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            if (ScriptPauseController.isPaused()) {
+                Microbot.status = ScriptPauseController.PAUSED_STATUS;
+                return false;
+            }
+            ScriptHeartbeatRegistry.recordHeartbeat(this.getClass().getName());
+            heartbeatRecorded = true;
+        }
 
         if (Microbot.isLoggedIn() && !SessionFatigue.isActive()) {
             SessionFatigue.startSession();
