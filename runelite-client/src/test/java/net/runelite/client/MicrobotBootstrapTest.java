@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Set;
 import joptsimple.OptionException;
 import joptsimple.ValueConversionException;
+import net.runelite.client.launcher.StartupPolicyLaunchControl;
 import net.runelite.client.plugins.microbot.externalplugins.LivePluginManager;
 import net.runelite.client.plugins.microbot.externalplugins.MicrobotPluginManager;
 import okhttp3.OkHttpClient;
@@ -126,6 +127,34 @@ public class MicrobotBootstrapTest
 		assertFalse(parsed.options.has("safe-mode"));
 		assertFalse(parsed.options.has("insecure-skip-tls-verification"));
 		assertFalse(parsed.options.has(parsed.insecureWriteCredentials));
+	}
+
+	@Test
+	public void startupPolicyReachesCoreBindingsWithoutChangingProfileOrPositionalArguments() throws Exception
+	{
+		File previousSession = new File(temporary.getRoot(), "previous.session");
+		try (StartupPolicyLaunchControl policy = StartupPolicyLaunchControl.prepare(new String[]{
+			"--sessionfile", previousSession.getAbsolutePath(), "--profile", "local-profile",
+			"--character=--sessionfile", "--", "--sessionfile", "positional-value"
+		}))
+		{
+			MicrobotBootstrap.ParsedArguments parsed = MicrobotBootstrap.parseArguments(policy.getForwardedArguments());
+			File session = parsed.options.valueOf(parsed.sessionfile);
+			assertFalse(session.equals(previousSession));
+			assertFalse(session.equals(RuneLite.DEFAULT_SESSION_FILE));
+			assertTrue(session.getParentFile().isDirectory());
+			assertFalse(session.exists());
+			assertEquals("local-profile", parsed.options.valueOf("profile"));
+			assertEquals("--sessionfile", parsed.options.valueOf("character"));
+			assertEquals(List.of("--sessionfile", "positional-value"), parsed.options.nonOptionArguments());
+
+			RuneLiteModule module = MicrobotBootstrap.createRuneLiteModule(parsed, mock(OkHttpClient.class),
+				() -> null, mock(RuntimeConfigLoader.class), false, false);
+			Map<Key<?>, Binding<?>> bindings = bindings(Elements.getElements(module));
+			assertEquals(Boolean.TRUE, namedValue(bindings, Boolean.class, "noupdate"));
+			assertEquals(session, namedValue(bindings, File.class, "sessionfile"));
+			assertEquals("local-profile", namedValue(bindings, String.class, "profile"));
+		}
 	}
 
 	@Test

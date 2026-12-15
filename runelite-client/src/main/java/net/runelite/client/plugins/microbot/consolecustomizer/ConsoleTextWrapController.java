@@ -6,6 +6,7 @@ package net.runelite.client.plugins.microbot.consolecustomizer;
 
 import java.awt.Component;
 import java.awt.Container;
+import java.beans.PropertyChangeListener;
 import java.lang.reflect.Field;
 import java.util.Objects;
 import javax.inject.Inject;
@@ -13,7 +14,6 @@ import javax.inject.Singleton;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
-import javax.swing.Timer;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.client.ui.ClientUI;
 
@@ -21,17 +21,19 @@ import net.runelite.client.ui.ClientUI;
 @Singleton
 final class ConsoleTextWrapController
 {
-	private static final int REFRESH_INTERVAL_MS = 500;
 	private static final String CONSOLE_PANEL_FIELD = "consolePanel";
 
 	private final Object clientUi;
-	private Timer refreshTimer;
+	private final ConsoleUiWatcher uiWatcher = new ConsoleUiWatcher();
+	private final PropertyChangeListener settingsListener = event -> applyWrapping();
 	private JTextArea textArea;
 	private JScrollPane scrollPane;
 	private boolean originalLineWrap;
 	private boolean originalWrapStyleWord;
 	private int originalHorizontalPolicy;
 	private boolean reflectionWarningLogged;
+	private boolean running;
+	private boolean applying;
 
 	@Inject
 	ConsoleTextWrapController(ClientUI clientUi)
@@ -46,32 +48,32 @@ final class ConsoleTextWrapController
 
 	void start()
 	{
-		if (refreshTimer == null)
+		if (!running)
 		{
-			refreshTimer = new Timer(REFRESH_INTERVAL_MS, event -> refresh());
-			refreshTimer.setRepeats(true);
+			running = true;
+			uiWatcher.start(this::findConsolePanel, this::refresh);
 		}
-		refresh();
-		refreshTimer.start();
 	}
 
 	void stop()
 	{
-		if (refreshTimer != null)
-		{
-			refreshTimer.stop();
-			refreshTimer = null;
-		}
+		running = false;
+		uiWatcher.stop();
 		restoreCurrent();
 	}
 
 	void refresh()
 	{
+		if (!running || applying)
+		{
+			return;
+		}
 		try
 		{
 			Object consolePanel = readField(clientUi, CONSOLE_PANEL_FIELD);
 			if (!(consolePanel instanceof Component))
 			{
+				restoreCurrent();
 				return;
 			}
 
@@ -83,6 +85,7 @@ final class ConsoleTextWrapController
 					foundTextArea);
 			if (foundTextArea == null || foundScrollPane == null)
 			{
+				restoreCurrent();
 				return;
 			}
 
@@ -94,14 +97,12 @@ final class ConsoleTextWrapController
 				originalLineWrap = textArea.getLineWrap();
 				originalWrapStyleWord = textArea.getWrapStyleWord();
 				originalHorizontalPolicy = scrollPane.getHorizontalScrollBarPolicy();
+				textArea.addPropertyChangeListener("lineWrap", settingsListener);
+				textArea.addPropertyChangeListener("wrapStyleWord", settingsListener);
+				scrollPane.addPropertyChangeListener("horizontalScrollBarPolicy", settingsListener);
 			}
 
-			textArea.setLineWrap(true);
-			textArea.setWrapStyleWord(true);
-			scrollPane.setHorizontalScrollBarPolicy(
-				JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
-			textArea.revalidate();
-			scrollPane.revalidate();
+			applyWrapping();
 		}
 		catch (ReflectiveOperationException | RuntimeException ex)
 		{
@@ -113,16 +114,60 @@ final class ConsoleTextWrapController
 		}
 	}
 
+	private Component findConsolePanel()
+	{
+		try
+		{
+			Object panel = readField(clientUi, CONSOLE_PANEL_FIELD);
+			return panel instanceof Component ? (Component) panel : null;
+		}
+		catch (ReflectiveOperationException ex)
+		{
+			return null;
+		}
+	}
+
+	private void applyWrapping()
+	{
+		if (!running || applying || textArea == null || scrollPane == null)
+		{
+			return;
+		}
+		applying = true;
+		try
+		{
+			if (!textArea.getLineWrap())
+			{
+				textArea.setLineWrap(true);
+			}
+			if (!textArea.getWrapStyleWord())
+			{
+				textArea.setWrapStyleWord(true);
+			}
+			if (scrollPane.getHorizontalScrollBarPolicy() != JScrollPane.HORIZONTAL_SCROLLBAR_NEVER)
+			{
+				scrollPane.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+			}
+		}
+		finally
+		{
+			applying = false;
+		}
+	}
+
 	private void restoreCurrent()
 	{
 		if (textArea != null)
 		{
+			textArea.removePropertyChangeListener("lineWrap", settingsListener);
+			textArea.removePropertyChangeListener("wrapStyleWord", settingsListener);
 			textArea.setLineWrap(originalLineWrap);
 			textArea.setWrapStyleWord(originalWrapStyleWord);
 			textArea.revalidate();
 		}
 		if (scrollPane != null)
 		{
+			scrollPane.removePropertyChangeListener("horizontalScrollBarPolicy", settingsListener);
 			scrollPane.setHorizontalScrollBarPolicy(originalHorizontalPolicy);
 			scrollPane.revalidate();
 		}

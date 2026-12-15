@@ -24,6 +24,8 @@ final class ExternalScriptListVisibilityController
 		"net.runelite.client.plugins.microbot.ui.MicrobotPluginListItem";
 
 	private final Function<Component, Plugin> pluginResolver;
+	private final Set<Component> observedComponents =
+		Collections.newSetFromMap(new IdentityHashMap<>());
 	private final Set<Container> observedContainers =
 		Collections.newSetFromMap(new IdentityHashMap<>());
 	private final Set<Component> pendingDetachments =
@@ -44,6 +46,7 @@ final class ExternalScriptListVisibilityController
 	};
 
 	private Component root;
+	private long generation;
 
 	ExternalScriptListVisibilityController()
 	{
@@ -61,7 +64,6 @@ final class ExternalScriptListVisibilityController
 		requireEventDispatchThread();
 		if (this.root == root)
 		{
-			apply();
 			return;
 		}
 		stop();
@@ -69,24 +71,17 @@ final class ExternalScriptListVisibilityController
 		observe(root);
 	}
 
-	void apply()
-	{
-		requireEventDispatchThread();
-		if (root != null)
-		{
-			observe(root);
-		}
-	}
-
 	void stop()
 	{
 		requireEventDispatchThread();
+		generation++;
 		root = null;
 		for (Container container : observedContainers)
 		{
 			container.removeContainerListener(containerListener);
 		}
 		observedContainers.clear();
+		observedComponents.clear();
 		pendingDetachments.clear();
 	}
 
@@ -103,10 +98,17 @@ final class ExternalScriptListVisibilityController
 
 	private void observe(Component component)
 	{
+		if (component == null || !observedComponents.add(component))
+		{
+			return;
+		}
 		Plugin plugin = pluginResolver.apply(component);
 		if (shouldHide(plugin))
 		{
 			hide(component);
+			// A row owns an immutable plugin descriptor. Its inner controls cannot
+			// change its eligibility, and will be detached together with the row.
+			return;
 		}
 
 		if (!(component instanceof Container))
@@ -126,6 +128,7 @@ final class ExternalScriptListVisibilityController
 
 	private void forget(Component component)
 	{
+		observedComponents.remove(component);
 		pendingDetachments.remove(component);
 		if (!(component instanceof Container))
 		{
@@ -150,11 +153,17 @@ final class ExternalScriptListVisibilityController
 			return;
 		}
 
+		long requestedGeneration = generation;
 		SwingUtilities.invokeLater(() ->
 		{
+			if (requestedGeneration != generation)
+			{
+				return;
+			}
 			pendingDetachments.remove(component);
 			if (root == null
 				|| component.getParent() != parent
+				|| !SwingUtilities.isDescendingFrom(component, root)
 				|| !shouldHide(pluginResolver.apply(component)))
 			{
 				return;

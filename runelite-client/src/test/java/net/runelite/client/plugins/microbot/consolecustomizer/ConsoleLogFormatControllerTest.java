@@ -6,6 +6,7 @@ import ch.qos.logback.classic.PatternLayout;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.LoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import javax.swing.SwingUtilities;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -74,6 +75,46 @@ public class ConsoleLogFormatControllerTest
 		assertFalse("Stopping customization restores the original unfiltered layout",
 			clientUi.consoleLogAppender.output.toString().isEmpty());
 		assertEquals("The plain restored layout must not register extra metadata", 1, colorRegistry.pendingCount());
+	}
+
+	@Test
+	public void loggerResetReinstallsTheTrackedLayoutWithoutPolling() throws Exception
+	{
+		SwingUtilities.invokeAndWait(() ->
+		{
+			controller.start(false, false);
+			context.reset();
+			// The original appender also recreates its layout during reset.
+			clientUi.consoleLogAppender.replaceLayout(ORIGINAL_PATTERN);
+		});
+		SwingUtilities.invokeAndWait(() -> { });
+		assertTrue(clientUi.consoleLogAppender.layout() instanceof LevelAwarePatternLayout);
+		assertEquals(ConsoleLogPatternFactory.create(false, false), clientUi.consoleLogAppender.pattern());
+	}
+
+	@Test
+	public void queuedResetDoesNotReinstallAfterStopOrRestart() throws Exception
+	{
+		SwingUtilities.invokeAndWait(() ->
+		{
+			controller.start(false, false);
+			context.reset();
+			controller.stop();
+		});
+		SwingUtilities.invokeAndWait(() -> { });
+		assertEquals(PatternLayout.class, clientUi.consoleLogAppender.layout().getClass());
+		assertEquals(ORIGINAL_PATTERN, clientUi.consoleLogAppender.pattern());
+		assertTrue(context.getCopyOfListenerList().isEmpty());
+
+		SwingUtilities.invokeAndWait(() -> controller.start(true, true));
+		assertEquals(1, context.getCopyOfListenerList().size());
+		SwingUtilities.invokeAndWait(() ->
+		{
+			context.reset();
+			clientUi.consoleLogAppender.replaceLayout(ORIGINAL_PATTERN);
+		});
+		SwingUtilities.invokeAndWait(() -> { });
+		assertEquals(ConsoleLogPatternFactory.create(true, true), clientUi.consoleLogAppender.pattern());
 	}
 
 	@Test

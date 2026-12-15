@@ -30,11 +30,19 @@ public class ConsoleLogKeywordFilterTest
 	}
 
 	@Test
-	public void startsDisabledAndIgnoresAnEmptyKeywordList()
+	public void startsDisabledAndUsesDefaultKeywordsWhenUnset()
 	{
-		LoggingEvent event = event(Level.WARN, "transport timeout", null);
+		LoggingEvent event = event(Level.INFO, "[WebWalk] calculating route", null);
 		assertFalse(filter.shouldHide(event));
-		filter.update(true, "  \n\t\r\n  ", false);
+		for (String keywords : new String[]{null, "", "  \n\t\r\n  "})
+		{
+			filter.update(true, keywords, false);
+			assertTrue(filter.shouldHide(event));
+			assertTrue(filter.shouldHide(event(Level.INFO, "[Walker] walking to destination", null)));
+			assertTrue(filter.shouldHide(event(Level.WARN, "Failed to load exit portal config", null)));
+			assertFalse(filter.shouldHide(event(Level.WARN, "transport timeout", null)));
+		}
+		filter.update(false, "", false);
 		assertFalse(filter.shouldHide(event));
 	}
 
@@ -55,6 +63,7 @@ public class ConsoleLogKeywordFilterTest
 		assertTrue(filter.shouldHide(event(Level.INFO, "TRANSPORT TIMEOUT while connecting", null)));
 		assertTrue(filter.shouldHide(event(Level.ERROR, "The retry exhausted marker occurred", null)));
 		assertFalse(filter.shouldHide(event(Level.WARN, "transport retry completed", null)));
+		assertFalse(filter.shouldHide(event(Level.INFO, "[WebWalk] calculating route", null)));
 	}
 
 	@Test

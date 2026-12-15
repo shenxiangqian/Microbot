@@ -21,6 +21,7 @@ import net.runelite.client.launcher.LowDetailLaunchArguments;
 import net.runelite.client.launcher.LowDetailLaunchControl;
 import net.runelite.client.launcher.ScriptLaunchArguments;
 import net.runelite.client.launcher.ScriptLaunchControl;
+import net.runelite.client.launcher.StartupPolicyLaunchControl;
 
 /**
  * Thin application entry point for Microbot-specific launch arguments.
@@ -67,7 +68,17 @@ public final class MicrobotLauncher
 		DeferredExternalPluginsLaunchControl.prepare();
 		try
 		{
-			if (!MicrobotBootstrap.start(rewriteArguments(scriptArguments.getForwardedArguments())))
+			boolean started;
+			try (StartupPolicyLaunchControl policy = StartupPolicyLaunchControl.prepare(
+				rewriteArguments(scriptArguments.getForwardedArguments())))
+			{
+				started = MicrobotBootstrap.start(policy.getForwardedArguments());
+				if (started)
+				{
+					policy.keepSessionUntilExit();
+				}
+			}
+			if (!started)
 			{
 				DeferredExternalPluginsLaunchControl.cancel("Client startup did not complete.");
 				return;

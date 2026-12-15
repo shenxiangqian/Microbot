@@ -27,7 +27,10 @@ final class PreLoginOverlayPane extends JComponent
 
 	void clearFrame()
 	{
-		setFrame(null);
+		if (frame != null)
+		{
+			setFrame(null);
+		}
 	}
 
 	@Override

@@ -13,13 +13,13 @@ import static org.junit.Assert.assertTrue;
 public class PreLoginOverlayPluginTest
 {
 	@Test
-	public void pluginIsVisibleMicrobotPluginAndDisabledByDefault()
+	public void pluginIsVisibleMicrobotPluginAndEnabledByDefault()
 		throws Exception
 	{
 		PluginDescriptor descriptor = PreLoginOverlayPlugin.class
 			.getAnnotation(PluginDescriptor.class);
 		assertNotNull(descriptor);
-		assertFalse(descriptor.enabledByDefault());
+		assertTrue(descriptor.enabledByDefault());
 		assertFalse(descriptor.hidden());
 		assertTrue(Arrays.asList(descriptor.tags()).contains("microbot"));
 

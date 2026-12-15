@@ -9,59 +9,88 @@ import java.awt.Container;
 import java.awt.Frame;
 import java.awt.Rectangle;
 import java.awt.event.ActionListener;
+import java.util.function.Supplier;
 import javax.inject.Singleton;
 import javax.swing.JButton;
 import javax.swing.SwingUtilities;
-import javax.swing.Timer;
 import net.runelite.client.ui.ClientUI;
 import net.runelite.client.ui.ContainableFrame;
 
 @Singleton
 final class ConsoleWindowController
 {
-	private static final int BUTTON_SEARCH_INTERVAL_MS = 250;
 	private static final String SHOW_CONSOLE = "Show console";
 	private static final String HIDE_CONSOLE = "Hide console";
 
 	private final ActionListener toggleListener = event -> beforeToggle();
-	private Timer buttonSearchTimer;
+	private final ConsoleUiWatcher uiWatcher = new ConsoleUiWatcher();
+	private final Supplier<? extends ContainableFrame> frameSupplier;
+	private final Supplier<? extends Component> rootSupplier;
 	private JButton toggleButton;
+	private ContainableFrame toggleFrame;
 	private Rectangle boundsBeforeShow;
+	private ContainableFrame boundsFrame;
+	private long generation;
+	private boolean running;
+
+	ConsoleWindowController()
+	{
+		this(ClientUI::getFrame, ClientUI::getFrame);
+	}
+
+	ConsoleWindowController(Supplier<? extends ContainableFrame> frameSupplier,
+		Supplier<? extends Component> rootSupplier)
+	{
+		this.frameSupplier = frameSupplier;
+		this.rootSupplier = rootSupplier;
+	}
 
 	void start()
 	{
-		if (buttonSearchTimer == null)
+		if (!running)
 		{
-			buttonSearchTimer = new Timer(
-				BUTTON_SEARCH_INTERVAL_MS,
-				event -> bindToggleButton());
-			buttonSearchTimer.setRepeats(true);
+			running = true;
+			generation++;
+			uiWatcher.start(rootSupplier, this::bindToggleButton);
 		}
-		bindToggleButton();
-		buttonSearchTimer.start();
 	}
 
 	void stop()
 	{
-		if (buttonSearchTimer != null)
-		{
-			buttonSearchTimer.stop();
-			buttonSearchTimer = null;
-		}
+		running = false;
+		generation++;
+		uiWatcher.stop();
 		unbindToggleButton();
 		boundsBeforeShow = null;
+		boundsFrame = null;
 	}
 
 	private void bindToggleButton()
 	{
-		ContainableFrame frame = ClientUI.getFrame();
-		JButton found = frame == null ? null : findToggleButton(frame);
-		if (found == toggleButton)
+		ContainableFrame frame = frameSupplier.get();
+		Component root = rootSupplier.get();
+		if (!running)
+		{
+			return;
+		}
+		if (boundsFrame != null && frame != null && boundsFrame != frame)
+		{
+			boundsBeforeShow = null;
+			boundsFrame = null;
+		}
+		if (toggleButton != null && frame == toggleFrame && root != null
+			&& SwingUtilities.isDescendingFrom(toggleButton, root))
+		{
+			return;
+		}
+		JButton found = frame == null || root == null ? null : findToggleButton(root);
+		if (found == toggleButton && frame == toggleFrame)
 		{
 			return;
 		}
 		unbindToggleButton();
 		toggleButton = found;
+		toggleFrame = frame;
 		if (toggleButton != null)
 		{
 			// Swing fires the most recently added listener first, so the pre-show bounds are
@@ -77,12 +106,13 @@ final class ConsoleWindowController
 			toggleButton.removeActionListener(toggleListener);
 			toggleButton = null;
 		}
+		toggleFrame = null;
 	}
 
 	private void beforeToggle()
 	{
-		ContainableFrame frame = ClientUI.getFrame();
-		if (frame == null || toggleButton == null)
+		ContainableFrame frame = frameSupplier.get();
+		if (!running || frame == null || toggleButton == null)
 		{
 			return;
 		}
@@ -93,23 +123,33 @@ final class ConsoleWindowController
 			boundsBeforeShow = isNormal(frame)
 				? new Rectangle(frame.getBounds())
 				: null;
+			boundsFrame = boundsBeforeShow == null ? null : frame;
 			return;
 		}
 
 		if (HIDE_CONSOLE.equals(tooltip))
 		{
-			Rectangle restoreBounds = boundsBeforeShow;
+			Rectangle restoreBounds = boundsFrame == frame ? boundsBeforeShow : null;
 			boundsBeforeShow = null;
+			boundsFrame = null;
 			if (restoreBounds != null)
 			{
-				SwingUtilities.invokeLater(() -> restoreAfterHide(frame, restoreBounds));
+				long expectedGeneration = generation;
+				JButton button = toggleButton;
+				SwingUtilities.invokeLater(() ->
+				{
+					if (running && generation == expectedGeneration && toggleButton == button)
+					{
+						restoreAfterHide(frame, restoreBounds);
+					}
+				});
 			}
 		}
 	}
 
 	private void restoreAfterHide(ContainableFrame frame, Rectangle restoreBounds)
 	{
-		if (!isNormal(frame)
+		if (frameSupplier.get() != frame || !isNormal(frame)
 			|| toggleButton == null
 			|| !SHOW_CONSOLE.equals(toggleButton.getToolTipText()))
 		{

@@ -4,12 +4,17 @@
  */
 package net.runelite.client.plugins.microbot.consolecustomizer;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.PatternLayout;
+import ch.qos.logback.classic.spi.LoggerContextListener;
 import ch.qos.logback.core.AppenderBase;
 import java.lang.reflect.Field;
 import java.util.Objects;
 import javax.inject.Inject;
 import javax.inject.Singleton;
+import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.client.ui.ClientUI;
@@ -18,14 +23,49 @@ import net.runelite.client.ui.ClientUI;
 @Singleton
 final class ConsoleLogFormatController
 {
-	private static final int REFRESH_INTERVAL_MS = 500;
+	private static final int DISCOVERY_INTERVAL_MS = 1000;
+	private static final int MAX_DISCOVERY_ATTEMPTS = 60;
 	private static final String APPENDER_FIELD = "consoleLogAppender";
 	private static final String LAYOUT_FIELD = "layout";
 
 	private final Object clientUi;
 	private final ConsoleLogColorRegistry colorRegistry;
 	private final ConsoleLogKeywordFilter keywordFilter;
-	private Timer refreshTimer;
+	private final LoggerContextListener resetListener = new LoggerContextListener()
+	{
+		@Override
+		public boolean isResetResistant()
+		{
+			return true;
+		}
+
+		@Override
+		public void onReset(LoggerContext context)
+		{
+			queueRefreshAfterReset();
+		}
+
+		@Override
+		public void onStart(LoggerContext context)
+		{
+			queueRefreshAfterReset();
+		}
+
+		@Override
+		public void onStop(LoggerContext context)
+		{
+		}
+
+		@Override
+		public void onLevelChange(Logger logger, Level level)
+		{
+		}
+	};
+	private Timer discoveryTimer;
+	private LoggerContext loggingContext;
+	private int discoveryAttempts;
+	private long generation;
+	private boolean resetRefreshQueued;
 	private Object currentAppender;
 	private String originalPattern;
 	private String desiredPattern;
@@ -63,19 +103,18 @@ final class ConsoleLogFormatController
 		this.keywordFilter = Objects.requireNonNull(keywordFilter);
 	}
 
-	void start(boolean showLogLevel, boolean showLoggerName)
+	synchronized void start(boolean showLogLevel, boolean showLoggerName)
 	{
+		if (!running)
+		{
+			generation++;
+			discoveryAttempts = 0;
+		}
 		running = true;
 		update(showLogLevel, showLoggerName);
-		if (refreshTimer == null)
-		{
-			refreshTimer = new Timer(REFRESH_INTERVAL_MS, event -> refresh());
-			refreshTimer.setRepeats(true);
-		}
-		refreshTimer.start();
 	}
 
-	void update(boolean showLogLevel, boolean showLoggerName)
+	synchronized void update(boolean showLogLevel, boolean showLoggerName)
 	{
 		desiredPattern = ConsoleLogPatternFactory.create(showLogLevel, showLoggerName);
 		if (running)
@@ -84,20 +123,46 @@ final class ConsoleLogFormatController
 		}
 	}
 
-	void stop()
+	synchronized void stop()
 	{
 		running = false;
-		if (refreshTimer != null)
+		generation++;
+		resetRefreshQueued = false;
+		stopDiscovery();
+		if (loggingContext != null)
 		{
-			refreshTimer.stop();
-			refreshTimer = null;
+			loggingContext.removeListener(resetListener);
+			loggingContext = null;
 		}
 		restoreOriginalPattern();
 		currentAppender = null;
 		originalPattern = null;
 	}
 
-	void refresh()
+	private synchronized void queueRefreshAfterReset()
+	{
+		if (!running || resetRefreshQueued)
+		{
+			return;
+		}
+		resetRefreshQueued = true;
+		long expectedGeneration = generation;
+		// A reset restarts the upstream appender and replaces its private layout. Wait until
+		// the reset has unwound instead of mutating Logback's listeners from inside its callback.
+		SwingUtilities.invokeLater(() ->
+		{
+			synchronized (ConsoleLogFormatController.this)
+			{
+				if (running && generation == expectedGeneration)
+				{
+					resetRefreshQueued = false;
+					refresh();
+				}
+			}
+		});
+	}
+
+	synchronized void refresh()
 	{
 		if (!running || desiredPattern == null)
 		{
@@ -109,19 +174,35 @@ final class ConsoleLogFormatController
 			Object appender = readField(clientUi, APPENDER_FIELD);
 			if (!(appender instanceof AppenderBase))
 			{
+				discoverLater();
 				return;
 			}
 
 			PatternLayout currentLayout = readLayout(appender);
 			if (currentLayout == null)
 			{
+				discoverLater();
 				return;
 			}
 
 			if (appender != currentAppender)
 			{
+				restoreOriginalPattern();
 				currentAppender = appender;
 				originalPattern = currentLayout.getPattern();
+			}
+			if (((AppenderBase<?>) appender).getContext() instanceof LoggerContext)
+			{
+				LoggerContext context = (LoggerContext) ((AppenderBase<?>) appender).getContext();
+				if (context != loggingContext)
+				{
+					if (loggingContext != null)
+					{
+						loggingContext.removeListener(resetListener);
+					}
+					loggingContext = context;
+					context.addListener(resetListener);
+				}
 			}
 			if (!desiredPattern.equals(currentLayout.getPattern())
 				|| !(currentLayout instanceof LevelAwarePatternLayout)
@@ -133,10 +214,45 @@ final class ConsoleLogFormatController
 						(AppenderBase<?>) appender,
 						desiredPattern));
 			}
+			stopDiscovery();
 		}
 		catch (ReflectiveOperationException | RuntimeException ex)
 		{
 			logReflectionWarning(ex);
+		}
+	}
+
+	private void discoverLater()
+	{
+		if (discoveryTimer != null || discoveryAttempts >= MAX_DISCOVERY_ATTEMPTS)
+		{
+			return;
+		}
+		long expectedGeneration = generation;
+		discoveryTimer = new Timer(DISCOVERY_INTERVAL_MS, event ->
+		{
+			synchronized (ConsoleLogFormatController.this)
+			{
+				if (!running || generation != expectedGeneration)
+				{
+					return;
+				}
+				if (++discoveryAttempts >= MAX_DISCOVERY_ATTEMPTS)
+				{
+					stopDiscovery();
+				}
+				refresh();
+			}
+		});
+		discoveryTimer.start();
+	}
+
+	private void stopDiscovery()
+	{
+		if (discoveryTimer != null)
+		{
+			discoveryTimer.stop();
+			discoveryTimer = null;
 		}
 	}
 

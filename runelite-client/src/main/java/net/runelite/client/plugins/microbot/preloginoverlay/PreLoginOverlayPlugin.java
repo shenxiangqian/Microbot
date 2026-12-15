@@ -19,6 +19,7 @@ import net.runelite.client.plugins.microbot.ScriptStarted;
 @PluginDescriptor(
 	name = PluginDescriptor.Default + "Pre-Login Script Canvas",
 	description = "Renders the active Microbot script canvas on the login screen",
+	version = "1.1.1",
 	tags = {"microbot", "script", "overlay", "canvas", "login"},
 	enabledByDefault = true
 )

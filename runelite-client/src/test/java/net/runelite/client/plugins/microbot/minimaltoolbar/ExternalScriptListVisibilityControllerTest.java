@@ -7,6 +7,7 @@ package net.runelite.client.plugins.microbot.minimaltoolbar;
 import java.awt.Component;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 import net.runelite.client.plugins.Plugin;
@@ -14,6 +15,7 @@ import net.runelite.client.plugins.PluginDescriptor;
 import org.junit.Test;
 
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -85,6 +87,68 @@ public class ExternalScriptListVisibilityControllerTest
 		assertTrue(!ExternalScriptListVisibilityController.shouldHide(
 			new InternalPlugin()));
 		assertTrue(!ExternalScriptListVisibilityController.shouldHide(null));
+	}
+
+	@Test
+	public void observesOnlyNewSubtreesInsteadOfRevisitingExistingRows() throws Exception
+	{
+		JPanel root = new JPanel();
+		JPanel rows = new JPanel();
+		JPanel internal = new JPanel();
+		JPanel external = new JPanel();
+		AtomicInteger existingReads = new AtomicInteger();
+		ExternalScriptListVisibilityController controller =
+			new ExternalScriptListVisibilityController(component ->
+			{
+				if (component == internal)
+				{
+					existingReads.incrementAndGet();
+				}
+				return component == external ? new ExternalPlugin() : null;
+			});
+		SwingUtilities.invokeAndWait(() ->
+		{
+			root.add(rows);
+			rows.add(internal);
+			controller.start(root);
+			controller.start(root);
+			rows.add(external);
+		});
+		SwingUtilities.invokeAndWait(() ->
+		{
+			assertEquals(1, existingReads.get());
+			assertNull(external.getParent());
+			assertSame(rows, internal.getParent());
+			controller.stop();
+			assertEquals(0, root.getContainerListeners().length);
+			assertEquals(0, rows.getContainerListeners().length);
+		});
+	}
+
+	@Test
+	public void staleDetachCannotAffectANewRunOrAnUnrelatedParent() throws Exception
+	{
+		JPanel oldRoot = new JPanel();
+		JPanel newRoot = new JPanel();
+		JPanel movedRow = new JPanel();
+		JPanel replacement = new JPanel();
+		ExternalScriptListVisibilityController controller =
+			new ExternalScriptListVisibilityController(component ->
+				component == movedRow || component == replacement ? new ExternalPlugin() : null);
+		SwingUtilities.invokeAndWait(() ->
+		{
+			oldRoot.add(movedRow);
+			controller.start(oldRoot);
+			controller.stop();
+			newRoot.add(replacement);
+			controller.start(newRoot);
+		});
+		SwingUtilities.invokeAndWait(() ->
+		{
+			assertSame(oldRoot, movedRow.getParent());
+			assertNull(replacement.getParent());
+			controller.stop();
+		});
 	}
 
 	@PluginDescriptor(name = "External", isExternal = true)

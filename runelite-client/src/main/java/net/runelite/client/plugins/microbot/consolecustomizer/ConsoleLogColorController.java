@@ -5,12 +5,12 @@
 package net.runelite.client.plugins.microbot.consolecustomizer;
 
 import java.awt.Component;
+import java.beans.PropertyChangeListener;
 import java.lang.reflect.Field;
 import java.util.Objects;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import javax.swing.JTextArea;
-import javax.swing.Timer;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.plaf.TextUI;
@@ -23,18 +23,20 @@ import net.runelite.client.ui.ClientUI;
 @Singleton
 final class ConsoleLogColorController
 {
-	private static final int REFRESH_INTERVAL_MS = 500;
 	private static final String CONSOLE_PANEL_FIELD = "consolePanel";
 
 	private final Object clientUi;
 	private final ConsoleLogColorRegistry colorRegistry;
-	private Timer refreshTimer;
+	private final ConsoleUiWatcher uiWatcher = new ConsoleUiWatcher();
+	private final PropertyChangeListener textAreaListener = event -> refresh();
 	private JTextArea textArea;
 	private Document document;
 	private DocumentListener documentListener;
 	private TextUI originalUi;
 	private ColoredConsoleTextAreaUI coloredUi;
 	private boolean reflectionWarningLogged;
+	private boolean running;
+	private boolean applying;
 
 	@Inject
 	ConsoleLogColorController(
@@ -54,34 +56,35 @@ final class ConsoleLogColorController
 
 	void start()
 	{
-		colorRegistry.reset();
-		if (refreshTimer == null)
+		if (!running)
 		{
-			refreshTimer = new Timer(REFRESH_INTERVAL_MS, event -> refresh());
-			refreshTimer.setRepeats(true);
+			running = true;
+			colorRegistry.reset();
+			uiWatcher.start(this::findConsolePanel, this::refresh);
 		}
-		refresh();
-		refreshTimer.start();
 	}
 
 	void stop()
 	{
-		if (refreshTimer != null)
-		{
-			refreshTimer.stop();
-			refreshTimer = null;
-		}
+		running = false;
+		uiWatcher.stop();
 		restoreCurrent();
 		colorRegistry.reset();
 	}
 
 	void refresh()
 	{
+		if (!running || applying)
+		{
+			return;
+		}
+		applying = true;
 		try
 		{
 			Object consolePanel = readField(clientUi, CONSOLE_PANEL_FIELD);
 			if (!(consolePanel instanceof Component))
 			{
+				restoreCurrent();
 				return;
 			}
 
@@ -89,6 +92,7 @@ final class ConsoleLogColorController
 				(Component) consolePanel);
 			if (foundTextArea == null)
 			{
+				restoreCurrent();
 				return;
 			}
 
@@ -113,6 +117,23 @@ final class ConsoleLogColorController
 				log.warn("Unable to color the embedded console log", ex);
 			}
 		}
+		finally
+		{
+			applying = false;
+		}
+	}
+
+	private Component findConsolePanel()
+	{
+		try
+		{
+			Object panel = readField(clientUi, CONSOLE_PANEL_FIELD);
+			return panel instanceof Component ? (Component) panel : null;
+		}
+		catch (ReflectiveOperationException ex)
+		{
+			return null;
+		}
 	}
 
 	private void install(JTextArea foundTextArea)
@@ -124,12 +145,19 @@ final class ConsoleLogColorController
 		coloredUi = new ColoredConsoleTextAreaUI(colorRegistry);
 		documentListener = createDocumentListener();
 		document.addDocumentListener(documentListener);
+		textArea.addPropertyChangeListener("document", textAreaListener);
+		textArea.addPropertyChangeListener("UI", textAreaListener);
 		textArea.setUI(coloredUi);
 		textArea.repaint();
 	}
 
 	private void restoreCurrent()
 	{
+		if (textArea != null)
+		{
+			textArea.removePropertyChangeListener("document", textAreaListener);
+			textArea.removePropertyChangeListener("UI", textAreaListener);
+		}
 		if (document != null && documentListener != null)
 		{
 			document.removeDocumentListener(documentListener);

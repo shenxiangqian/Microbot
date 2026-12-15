@@ -4,6 +4,7 @@ import javax.inject.Inject;
 import javax.inject.Singleton;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.EventBus;
+import net.runelite.client.launcher.StartupPolicyLaunchControl;
 import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.plugins.microbot.MicrobotApi;
 import okhttp3.OkHttpClient;
@@ -19,6 +20,13 @@ public final class DeferredMicrobotPluginManager extends MicrobotPluginManager {
             DeferredExternalPluginCoordinator coordinator) {
         super(http, client, events, plugins, config, api, live);
         this.coordinator = coordinator;
+    }
+
+    @Override
+    public void init() {
+        if (!StartupPolicyLaunchControl.shouldSkipOnlineInitialization()) {
+            super.init();
+        }
     }
 
     @Override

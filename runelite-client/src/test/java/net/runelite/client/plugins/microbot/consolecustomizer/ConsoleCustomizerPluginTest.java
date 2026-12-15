@@ -31,10 +31,10 @@ public class ConsoleCustomizerPluginTest
 		ConsoleCustomizerConfig config = new ConsoleCustomizerConfig()
 		{
 		};
-		assertFalse(config.showLogLevel());
+		assertTrue(config.showLogLevel());
 		assertFalse(config.showLoggerName());
-		assertFalse(config.filterEnabled());
-		assertEquals("", config.filterKeywords());
+		assertTrue(config.filterEnabled());
+		assertEquals("[WebWalk]\n[Walker]\nFailed to load exit portal config", config.filterKeywords());
 		assertFalse(config.filterCaseSensitive());
 	}
 

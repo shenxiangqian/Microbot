@@ -24,7 +24,7 @@ net.runelite.client.MicrobotBootstrap.start(...)
 - 不修改 `ProxyConfiguration.java` 的代理实现。
 - 不修改 `LoginManager.java`，Jagex 参数不会自动提交登录。
 - 不修改 `JagexCredentials.java`，启动参数不会写入凭据文件或环境变量。
-- 原有 RuneLite 参数继续原样转发。
+- 原有 RuneLite 参数通常继续转发；正式入口固定归一化 `--noupdate`，并将 `--sessionfile` 替换为本次独立临时目录里尚不存在的 session 路径，以跳过旧 RuneLite 账号会话恢复。
 - 敏感的 Jagex 参数在调用 `MicrobotBootstrap.start()` 前移除，避免出现在 RuneLite 的启动参数日志中。
 - 独立代理参数会转换成 RuneLite 已支持的单个 `-proxy=` 参数，由原代理实现继续处理。
 
@@ -34,6 +34,10 @@ net.runelite.client.MicrobotBootstrap.start(...)
 
 ```text
 原始命令行参数
+    ↓
+IndexLaunchArguments.parse(...)
+    ├─ 提取 --index
+    └─ 从待转发参数中删除该参数
     ↓
 DisableSoundsLaunchArguments.parse(...)
     ├─ 提取 --disable-sounds
@@ -59,18 +63,30 @@ MicrobotLauncher.rewriteArguments(...)
     ├─ 提取独立的 --proxy-* 参数
     └─ 转换成 RuneLite 已支持的 -proxy=socks5://...
     ↓
+StartupPolicyLaunchControl
+    ├─ 确保 --noupdate，不重复添加
+    ├─ 用本次临时 session 路径替换原 --sessionfile
+    └─ 引导器执行期间跳过 Microbot 在线目录初始化
+    ↓
 MicrobotBootstrap.start(过滤和转换后的参数)
     ↓
 RuneLite 客户端完成初始化并返回
     ↓
+解除启动期间的在线目录初始化限制，不自动补拉目录
+    ↓
 启动后控制
-    ├─ DisableSoundsLaunchControl：关闭客户端声音并注册声音拦截器
+    ├─ IndexLaunchControl：应用窗口标题
     ├─ FpsLaunchControl：配置并启动 FPS Control
     ├─ LowDetailLaunchControl：配置并启动 Low Detail
-    └─ JagexLaunchLogin：仅切换 Jagex 角色，不提交登录
+    ├─ JagexLaunchLogin：仅切换 Jagex 角色，不提交登录
+    └─ DeferredExternalPluginsLaunchControl：就绪后加载本地外部 JAR
 ```
 
 调用顺序不能随意交换。Jagex 参数必须先移除，避免进入通用参数解析。自定义引导器只记录启动参数数量，不记录参数原文或 JVM 参数。Jagex 角色切换必须在 `MicrobotBootstrap.start()` 返回后进行，因为此时 Guice Injector、客户端线程和 Jagex 认证服务才可用。
+
+托盘关闭和 `--disable-sounds` 的 Windows 进程级静音仍在调用引导器前应用。启动策略不新增用户开关；已有 `--sessionfile` 会被明确替换，`--` 分隔符及后续文本保留。这里处理的 RuneLite 账号会话与 Jagex 游戏登录的 `--session-id` 无关，默认 `.runelite/session` 文件保持不动、不读取，其他本地配置和本地 JAR 继续使用原位置。
+
+成功启动后，本次临时 session 目录保留整个进程，手动登录 RuneLite 账号只写入该临时文件；启动失败或进程正常退出时清理本次私有文件。`DeferredMicrobotPluginManager` 仅在启动范围内跳过 `init()`，之后 Plugin Hub 手动刷新仍可联网。完整边界见 [外部脚本启动流程中的启动在线策略](EXTERNAL_PLUGIN_STARTUP_ZH.md#启动阶段的在线工作策略)。这不关闭全部联网，也不保证特定 CPU 降幅。
 
 ## 三、正式入口和构建配置
 
@@ -83,7 +99,7 @@ RuneLite 客户端完成初始化并返回
 - `:client:runTest`
 - shaded/release JAR Manifest 的 `Main-Class`
 
-`RuneLite` 仍然是可直接调用的上游兼容入口，但直接调用它会绕过本文档中的独立代理参数、恢复弹窗关闭和 Jagex 启动参数功能。
+`RuneLite` 仍然是可直接调用的上游兼容入口，但直接调用它会绕过本文档中的独立代理参数、恢复弹窗关闭、Jagex 启动参数和本次临时 RuneLite 会话等包装策略。
 
 ### 3.2 IDE 运行配置
 
@@ -294,51 +310,51 @@ Low Detail 使用无值开关：
 
 1. 从 Injector 获取 `ConfigManager` 和 `PluginManager`。
 2. 从已加载的核心插件中找到 `LowMemoryPlugin`。
-3. 持久写入 `lowmemory.lowDetail=true`。
+3. 持久写入 `lowmemory.lowDetail=true` 和 `lowmemory.hideLowerPlanes=true`。
 4. 将 Low Detail 插件标记为启用。
 5. 在 Swing EDT 上启动插件。
 6. 调用 `ConfigManager.sendConfig()`，立即保存配置和插件启用状态。
 
-不会修改 `lowmemory.hideLowerPlanes`，因此“隐藏较低楼层”继续保持用户原来的设置。如果插件已经运行，`ConfigChanged` 会让插件通过客户端线程立即应用低细节模式。
+该开关同时启用低细节和“隐藏较低楼层”，对齐 `D:\MicrobotNew` 的参数效果。
+如果插件已经运行，`ConfigChanged` 会让插件通过客户端线程应用低细节模式；楼层裁剪
+继续由原插件在 `BeforeRender` 中处理。
 
 ### 8.3 实现边界
 
 - 不修改 `LowMemoryPlugin.java` 或 `LowMemoryConfig.java`。
 - 插件启停遵守 `PluginManager` 的 EDT 约束。
 - 实际游戏客户端的内存模式修改继续由原插件通过 `ClientThread` 执行。
-- 后续不带 `--low-detail` 启动时，仍会保留本次持久写入的插件启用状态和 `lowDetail=true`。
+- 后续不带 `--low-detail` 启动时，仍会保留本次持久写入的插件启用状态、
+  `lowDetail=true` 和 `hideLowerPlanes=true`。用户可以通过 Low Detail 配置手动调整。
 
 ## 九、Disable Sounds 启动参数
 
 ### 9.1 参数接口
 
-整个客户端的应用层声音使用无值开关关闭：
+整个客户端的进程声音使用无值开关关闭：
 
 ```text
 --disable-sounds
 ```
 
-不支持 `--disable-sounds=true` 或其他带值形式。重复提供会在 RuneLite 启动前被拒绝。不传该参数时，包装器不会主动修改声音设置或注册声音拦截器。
+不支持 `--disable-sounds=true` 或其他带值形式。重复提供会在 RuneLite 启动前被拒绝。
+不传该参数时，包装器不启动进程静音控制器。
 
 ### 9.2 静音范围
 
-RuneLite 初始化完成后，`DisableSoundsLaunchControl` 会：
+`DisableSoundsLaunchControl` 在 RuneLite 初始化前启动 Windows Core Audio 进程静音，
+覆盖当前 JVM 的游戏声音、RuneLite 通知声音及直接使用 Java/系统音频接口的插件声音。
+默认音频会话先创建并设为静音，再允许客户端继续启动。
 
-1. 注册 `SoundEventSuppressor`，消费 `SoundEffectPlayed` 和 `AreaSoundEffectPlayed`，覆盖通过 RuneLite 游戏声音事件路由的插件音效。
-2. 通过 `ClientThread` 执行 `client.setMusicVolume(0)`，关闭游戏音乐。
-3. 把客户端持久偏好中的普通音效和区域音效音量设为 `0`。
-4. 持久写入 `runelite.notificationSound=OFF` 和 `runelite.notificationVolume=0`，关闭 RuneLite 原生及自定义通知音。
-5. 调用 `ConfigManager.sendConfig()` 保存 RuneLite 通知静音设置。
-
-该功能只关闭声音，不关闭桌面通知、托盘提示、弹窗或其他可视提醒。
+该功能只关闭声音，不关闭桌面通知、弹窗或其他可视提醒；不会持久修改游戏音量或
+RuneLite 通知配置。具体实现见本文的“Windows 进程级静音”小节。
 
 ### 9.3 实现边界
 
-- 游戏客户端的音量修改只在 `ClientThread` 上执行。
-- 声音事件拦截器使用最高事件优先级，尽早消费普通和区域音效。
-- 游戏音量和 RuneLite 通知设置会持久保存；事件拦截器属于当前 JVM，若需要继续拦截显式音量的插件声音，应在每次启动时继续传入 `--disable-sounds`。
-- 本方案覆盖游戏声音、RuneLite 通知声音以及经 RuneLite 事件路由的插件音效。
-- 极少数直接使用 Java `AudioSystem`、`Toolkit.beep()` 或操作系统音频接口且绕过 RuneLite 通知系统的第三方代码，不属于该事件拦截范围；彻底阻止这类声音需要平台相关的操作系统进程静音。
+- 当前仅支持 Windows，静音作用于当前 JVM 进程，不影响其他客户端或系统音量。
+- 不修改 `RuneLite.java`，不再注册声音事件拦截器，也不把游戏内三类音量归零。
+- 静音属于当前进程的运行控制，需要每次启动继续传入 `--disable-sounds`。
+- 如果启动前静音初始化失败，停止客户端启动并报告错误。
 
 ## 十、源码和测试文件清单
 
@@ -354,23 +370,23 @@ runelite-client/src/main/java/net/runelite/client/launcher/JagexLaunchArguments.
 runelite-client/src/main/java/net/runelite/client/launcher/JagexLaunchLogin.java
 runelite-client/src/main/java/net/runelite/client/launcher/LowDetailLaunchArguments.java
 runelite-client/src/main/java/net/runelite/client/launcher/LowDetailLaunchControl.java
-runelite-client/src/main/java/net/runelite/client/launcher/SoundEventSuppressor.java
+runelite-client/src/main/java/net/runelite/client/launcher/WindowsProcessAudioMuteController.java
 ```
 
 职责：
 
 - `MicrobotLauncher`：正式入口；关闭恢复弹窗；协调 Jagex 参数过滤、代理参数转换、RuneLite 启动和启动后角色选择。
 - `DisableSoundsLaunchArguments`：解析并移除无值的 `--disable-sounds` 开关。
-- `DisableSoundsLaunchControl`：通过客户端线程静音游戏，并持久关闭 RuneLite 通知音。
+- `DisableSoundsLaunchControl`：根据参数启动并持有 Windows 进程静音控制器。
 - `FpsLaunchArguments`：解析并移除 `--fps`，校验 `1–360` 的动态数值。
 - `FpsLaunchControl`：持久写入 FPS Control 配置，并在 EDT 上启用和启动插件。
 - `JagexLaunchArguments`：只负责 Jagex 参数解析、组合校验和生成过滤后的参数副本；`toString()` 不输出 session 或角色名。
 - `JagexLaunchLogin`：启动后补全角色名并调用现有 Jagex 角色切换服务；不提交登录。
 - `LowDetailLaunchArguments`：解析并移除无值的 `--low-detail` 开关。
-- `LowDetailLaunchControl`：持久启用 Low Detail，并在 EDT 上启动 `LowMemoryPlugin`。
+- `LowDetailLaunchControl`：持久启用低细节和下层隐藏，并在 EDT 上启动 `LowMemoryPlugin`。
 - `ScriptLaunchArguments`：解析并移除 `--script`，保留脚本名称的原始大小写。
 - `ScriptLaunchControl`：把一次性脚本启动请求交给默认启用的 Minimal Microbot Toolbar。
-- `SoundEventSuppressor`：消费普通和区域音效事件，拦截经 RuneLite 路由的插件音效。
+- `WindowsProcessAudioMuteController`：在启动前创建静音会话，维护当前进程后续音频会话的静音。
 
 ### 10.2 新增测试
 
@@ -378,6 +394,7 @@ runelite-client/src/main/java/net/runelite/client/launcher/SoundEventSuppressor.
 runelite-client/src/test/java/net/runelite/client/MicrobotLauncherTest.java
 runelite-client/src/test/java/net/runelite/client/launcher/DisableSoundsLaunchArgumentsTest.java
 runelite-client/src/test/java/net/runelite/client/launcher/DisableSoundsLaunchControlTest.java
+runelite-client/src/test/java/net/runelite/client/launcher/WindowsProcessAudioMuteControllerTest.java
 runelite-client/src/test/java/net/runelite/client/launcher/FpsLaunchArgumentsTest.java
 runelite-client/src/test/java/net/runelite/client/launcher/FpsLaunchControlTest.java
 runelite-client/src/test/java/net/runelite/client/launcher/JagexLaunchArgumentsTest.java
@@ -386,14 +403,14 @@ runelite-client/src/test/java/net/runelite/client/launcher/LowDetailLaunchArgume
 runelite-client/src/test/java/net/runelite/client/launcher/LowDetailLaunchControlTest.java
 runelite-client/src/test/java/net/runelite/client/launcher/ScriptLaunchArgumentsTest.java
 runelite-client/src/test/java/net/runelite/client/launcher/ScriptLaunchControlTest.java
-runelite-client/src/test/java/net/runelite/client/launcher/SoundEventSuppressorTest.java
 ```
 
 覆盖范围：
 
 - 带认证和不带认证的 SOCKS5 参数转换。
 - Disable Sounds 开关过滤、重复和带值形式校验。
-- 游戏三类音量、RuneLite 通知音配置以及声音事件消费。
+- 未启用静音参数时不初始化 Windows 音频接口。
+- 音频会话通知与缓存的去重、条件静音、失效/停止释放、迟到回调和本地 COM 回调表。
 - 代理用户名、密码中特殊字符的百分号编码。
 - IPv4/主机、端口、代理类型、参数缺失、重复和混用校验。
 - FPS 参数过滤、等号形式、范围边界、重复和非法值校验。
@@ -404,7 +421,7 @@ runelite-client/src/test/java/net/runelite/client/launcher/SoundEventSuppressorT
 - 传给 `JagexAuthService` 的 session、character id 和 display name 是否正确。
 - `toString()` 不泄露 session 或角色名。
 - Low Detail 开关过滤、重复和带值形式校验。
-- `lowmemory.lowDetail=true` 持久写入，以及插件启用和启动顺序。
+- `lowmemory.lowDetail=true` 与 `hideLowerPlanes=true` 持久写入，以及插件启用和启动顺序。
 
 ### 10.3 修改的配置和说明文件
 
@@ -453,13 +470,13 @@ runelite-client/src/main/java/net/runelite/client/plugins/lowmemory/LowMemoryCon
   --tests net.runelite.client.MicrobotLauncherTest `
   --tests net.runelite.client.launcher.DisableSoundsLaunchArgumentsTest `
   --tests net.runelite.client.launcher.DisableSoundsLaunchControlTest `
+  --tests net.runelite.client.launcher.WindowsProcessAudioMuteControllerTest `
   --tests net.runelite.client.launcher.FpsLaunchArgumentsTest `
   --tests net.runelite.client.launcher.FpsLaunchControlTest `
   --tests net.runelite.client.launcher.JagexLaunchArgumentsTest `
   --tests net.runelite.client.launcher.JagexLaunchLoginTest `
   --tests net.runelite.client.launcher.LowDetailLaunchArgumentsTest `
-  --tests net.runelite.client.launcher.LowDetailLaunchControlTest `
-  --tests net.runelite.client.launcher.SoundEventSuppressorTest
+  --tests net.runelite.client.launcher.LowDetailLaunchControlTest
 
 .\gradlew.bat :client:compileJava :client:checkstyleMain
 .\gradlew.bat :client:assemble
@@ -523,7 +540,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 - 不修改 `MicrobotPluginListPanel` 或 `MicrobotPluginListItem` 上游源码。
 - 从当前 Swing 布局容器中移除外部脚本行，但不从内部插件列表模型删除脚本。
 - 监听列表组件的动态新增，JAR 热更新、列表重建或配置档案切换后创建的新行会继续隐藏。
-- Minimal Microbot Toolbar 的定时刷新会再次扫描组件树，作为动态列表更新的兜底。
+- 初次发现后缓存组件并监听容器增删；只处理新增子树，不再定时重复扫描完整列表。
 - 外部脚本行已从 `DynamicGridLayout` 容器移除，因此不会留下空白占位。
 - 插件关闭时解除组件监听，并调用现有 `rebuildPluginList()` 恢复完整列表。
 - 内部模型保留，因此外部脚本选择弹窗、配置界面、`--script`、启动、暂停、停止、重启和 JAR 热更新功能保持不变。
@@ -538,9 +555,9 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 - 代理密码经过 user-info 百分号编码。
 - `--fps` 仍通过 FPS Control 插件实现，并在 EDT 上启用插件。
 - FPS 启动值仍写入全局和未聚焦目标，且持久保存。
-- `--disable-sounds` 仍关闭游戏三类音量、RuneLite 通知音和事件路由的插件音效。
-- 声音事件拦截器仍需在传入参数的当前 JVM 中注册。
-- `--low-detail` 仍只强制 `lowmemory.lowDetail=true`，不修改 `hideLowerPlanes`。
+- `--disable-sounds` 仍在 RuneLite 启动前应用当前进程静音，不修改游戏音量或通知配置。
+- 静音控制器不会修改其他进程的音频会话，停止时正确释放监听和 COM 引用。
+- `--low-detail` 同时强制 `lowmemory.lowDetail=true` 和 `hideLowerPlanes=true`。
 - Low Detail 插件仍在 EDT 上启动，客户端内存模式仍由原插件通过客户端线程修改。
 - Jagex session 参数没有传给 `MicrobotBootstrap.start()`。
 - Jagex 角色切换仍然只停留在登录界面。
@@ -561,7 +578,13 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 - `MicrobotLauncher` 在调用 `MicrobotBootstrap.start(...)` 前启动进程音频静音。
 - `DisableSoundsLaunchControl` 只负责按启动参数启动并持有控制器。
 - `WindowsProcessAudioMuteController` 使用项目已有的 JNA 调用 Windows Core Audio。
-- 控制器先创建并静音当前 JVM 的默认音频会话，再持续扫描并静音当前进程后续创建的音频会话。
+- 控制器先创建并静音当前 JVM 的默认音频会话，再注册新音频会话通知。
+  通知到达时按进程 ID 筛选，只缓存并静音属于当前 JVM 的会话。
+- 已缓存的会话读取当前静音状态，只有被取消静音时才再次调用 `SetMute(true)`；
+  不再每 50 毫秒枚举默认设备的所有进程音频会话、无条件重复写入静音。
+- 新会话通知可用时，全量会话枚举降低为每 10 秒一次的补充检查；通知注册失败时
+  回退原 50 毫秒发现周期，保留兼容行为。默认会话始终在客户端初始化前先行静音。
+- 会话失效时释放缓存引用；停止时解除通知、释放 COM 引用并终止后台控制循环。
 - 整个实现不修改 `RuneLite.java`，也不再修改游戏音量配置、RuneLite 通知配置或消费声音事件。
 
 行为说明：
@@ -730,7 +753,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/consolecustom
 
 ## 十八、登录界面脚本画布补丁插件
 
-项目新增普通 Microbot 插件 `Pre-Login Script Canvas`。插件显示在插件列表中且默认关闭；
+项目新增普通 Microbot 插件 `Pre-Login Script Canvas`。插件显示在插件列表中且默认启用；
 启用后，不需要修改现有脚本或让脚本额外注册接口，即可让当前运行脚本的动态画布在
 未登录状态下继续显示。
 
@@ -752,6 +775,10 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/preloginoverl
   `Script.isRunning()`。
 - 外部 JAR 没有把 `Script` 保存在普通字段时，使用现有 `PluginResources` 按
   ClassLoader 检查是否存在运行中的脚本。
+- 从候选所有者中明确排除 `ShortestPathPlugin`（Web Walker）。其基础服务循环始终
+  存活，不能据此判定用户启动了脚本；普通扫描、最近启动脚本及资源注册表后备路径
+  均使用同一规则，避免没有用户脚本时仍逐帧提交空白透明画布。不会笼统排除隐藏或
+  `alwaysOn` 的用户脚本，内部脚本与外部 JAR 脚本继续兼容。
 - 从 `OverlayManager` 的实时列表中选择归属于当前脚本插件的
   `OverlayPosition.DYNAMIC` Overlay。归属可以来自 `Overlay.getPlugin()`、插件持有的
   Overlay 字段、外部 JAR ClassLoader 或相同插件包。
@@ -762,9 +789,20 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/preloginoverl
 
 - 原生 `OverlayRenderer` 在非 `LOGGED_IN` 状态会直接跳过所有 Overlay，因此补丁不
   调用或替换原生渲染器。
-- 每约 250 毫秒重新识别当前脚本和画布，支持脚本切换、停止以及外部 JAR 重载。
-- 每帧由客户端线程调用脚本 Overlay 的 `render(Graphics2D)`，绘制到透明
-  `BufferedImage`；Swing EDT 只负责把完整帧提交给独立的透明 `JWindow`。
+- 通过 `DrawManager` 的游戏帧回调驱动刷新，移除原先独立运行的 33 毫秒 Swing
+  `Timer`。`--fps 10` 将实际游戏帧限制到约 10 FPS 时，补丁也随这些游戏帧刷新，
+  不会额外按约 30 FPS 生成画布。
+- 当前脚本和画布的自动发现结果会缓存约 250 毫秒；脚本、插件或游戏状态变化时请求
+  更新，支持脚本切换、停止以及外部 JAR 重载。
+- 先确认存在运行中的脚本及符合规则的 Overlay；没有可绘制画布时，不创建透明窗口
+  或图片缓冲，也不提交空帧。
+- 上述判断依据脚本所有者及 Overlay 注册情况，而不是 `render()` 返回值；合法画布
+  即使绘制后返回 `null` 也继续显示，不会为判断空白而逐像素扫描图片。
+- 每个需要绘制的游戏帧由客户端线程调用脚本 Overlay 的 `render(Graphics2D)`；
+  Swing EDT 只负责将完整帧提交给独立的透明 `JWindow`。
+- 透明 `BufferedImage` 使用可复用的双缓冲，不再每帧创建整张图片。每帧先清空后缓冲
+  的旧内容再绘制，完整帧交给 EDT 后切换前后缓冲，避免渲染线程和显示线程同时改写
+  同一张图片；仅在首次需要绘制或 Canvas 尺寸变化时创建或重建缓冲。
 - `JWindow` 以 RuneLite 主窗口为 owner，并持续跟随游戏 Canvas 的屏幕坐标和尺寸；
   它不再作为轻量 Swing 组件覆盖在重量级 AWT Canvas 的组件层级中，避免 Windows
   轻量级/重量级组件混合导致 Canvas 被裁剪成黑色。
@@ -772,14 +810,71 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/preloginoverl
   `WS_EX_NOACTIVATE` 和 `WS_EX_TOOLWINDOW` 扩展样式，使透明窗口鼠标穿透、不会获取
   焦点，也不会在任务栏形成独立窗口；登录界面的鼠标和键盘输入仍由游戏 Canvas 接收。
 - `LOGIN_SCREEN`、`LOGGING_IN`、`CONNECTION_LOST` 等未登录状态启用桥接绘制；进入
-  `LOGGED_IN` 后立即隐藏桥接层，恢复 RuneLite 原生 Overlay 绘制，避免重复画面。
+  `LOGGED_IN` 后立即清除并隐藏桥接层，恢复 RuneLite 原生 Overlay 绘制，避免重复画面。
+- 检测到脚本停止、画布移除或当前脚本消失时，清除显示内容；状态切换、Canvas 更换和
+  插件停用会让旧渲染结果失效，已排队的过期帧不能重新显示。
 - 某个脚本 Overlay 在未登录时依赖尚不存在的玩家或场景数据而抛出异常时，只跳过该
   Overlay 当前帧，并对同一 Overlay 类型最多记录一次调试信息。
-- 插件关闭时停止计时器、销毁透明窗口并清空所有画布引用。
+- 插件关闭时解除游戏帧回调、销毁透明窗口，清空图片缓冲及所有画布引用。
 
 该实现没有修改 `Overlay.java`、`OverlayRenderer.java`、`OverlayManager.java`、
 `ClientUI.java` 或任何现有脚本。脚本仍按原有方式调用 `overlayManager.add(...)`；补丁
 只是为未登录状态提供额外的兼容绘制通道。
+
+回归验证：`.\gradlew.bat :client:runUnitTests --tests '*preloginoverlay*'`。
+测试覆盖空画布不绘制、随游戏帧刷新、双缓冲复用和透明清理、帧请求合并、窗口尺寸和
+游戏状态变化，以及插件关闭再开启后的过期回调；还覆盖真实 Web Walker 类型无用户
+脚本时连续 10 帧不创建窗口、不提交客户端绘制，以及隐藏/常驻用户脚本、外部资源
+后备发现与停止重启。修复版本为 `1.1.1`；离线测试不代表实际 CPU 降幅。
+
+## 十九、UI 缓存与启动开销优化
+
+为减少与参考客户端之间的额外背景工作，自定义 UI 补丁不再以 250/500 毫秒周期
+重复扫描完整窗口或强制触发布局：
+
+- **Minimal Microbot Toolbar**：初次发现工具栏后缓存组件及注册表字段，监听容器
+  增删与按钮标签变化；只更新受影响的组件。插件、脚本、外部 JAR 和配置档案变化时
+  合并状态更新。组件尚未发现时保留低频发现；管理脚本期间保留轻量状态兜底，兼容
+  脚本 API 在没有插件启停事件时直接改变暂停状态，兜底不重新扫描整个窗口。
+  原工具栏按完整注册表计算新增按钮的插入索引，因此压缩显示期间使用局部注册表
+  适配：在原添加/移除操作前同步恢复完整组件顺序，操作结束后合并一次事件更新再
+  恢复白名单显示；停用时还原原注册表并保留期间的增删结果。不会伪造 Map 的大小，
+  不会留下隐藏按钮的布局占位。
+- **外部脚本列表隐藏**：首次扫描并监听容器变化，只检查新增子树；停止时解除监听，
+  再通过原有列表重建恢复完整内容。不会删除脚本模型或影响启动弹窗和 JAR 重载。
+- **Hide Microbot Cloud**：缓存容器并监听后续新增子树，Cloud 面板移除后不再
+  每 500 毫秒重复寻找。停用时先解除监听，再恢复移除的组件。
+- **Console Customizer**：缓存日志按钮、文本框、滚动面板和布局对象；容器结构、
+  文档、Look and Feel 或相关属性变化时才重新绑定或恢复定制。稳定时没有周期树扫描
+  和强制 `revalidate()`。尚未出现的组件使用有次数上限的发现重试，成功后停止。
+- 各控制器在停止时解除监听并使已排队的旧回调失效；自身移除、恢复或重建组件时
+  抑制重复更新，避免把事件驱动改成持续刷新循环。
+
+`--low-detail` 同时启用低细节和下层隐藏；`--disable-sounds` 改用会话通知、缓存和
+条件写入，具体参数行为见各自小节。以上修改均位于自定义插件与启动包装类，不修改
+`RuneLite.java`、`ClientUI.java`、`ClientToolbarPanel.java`、`LowMemoryPlugin.java`
+或 Microbot 原生配置面板源码。
+
+验证应覆盖动态新增和替换组件、停用恢复、快速停启、脚本启停及暂停、日志多行颜色/
+换行/过滤，以及静音会话去重和资源释放。离线测试用于验证控制流与兼容行为，不能
+据此给出真实客户端 CPU 降幅。
+
+相关回归测试可统一运行：
+
+```powershell
+.\gradlew.bat :client:runUnitTests `
+  --tests 'net.runelite.client.launcher.*' `
+  --tests '*minimaltoolbar*' `
+  --tests '*consolecustomizer*' `
+  --tests '*cloudhider*' `
+  --tests '*preloginoverlay*' --max-workers=2
+```
+
+2026-12-15 验证：上述 176 项定向测试通过，`checkstyleMain`、`checkstyleTest` 和
+`assemble` 通过。插件版本为 Minimal Microbot Toolbar `1.0.4`、Hide Microbot Cloud
+`1.1.0`、Console Customizer `1.2.0`。音频测试只使用模拟会话和本地 JNA 回调表，未
+访问真实音频设备或改变系统音量；没有启动游戏，实际 CPU 降幅与真实设备通知仍需
+在运行客户端中验证。
 
 ## `--index`：严格覆盖客户端窗口标题
 

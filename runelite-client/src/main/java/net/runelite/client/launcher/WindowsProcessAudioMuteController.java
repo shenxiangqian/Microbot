@@ -1,8 +1,12 @@
 package net.runelite.client.launcher;
 
+import com.sun.jna.CallbackReference;
+import com.sun.jna.Memory;
+import com.sun.jna.Native;
 import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
 import com.sun.jna.platform.win32.COM.Unknown;
+import com.sun.jna.platform.win32.COM.UnknownVTable;
 import com.sun.jna.platform.win32.Guid.CLSID;
 import com.sun.jna.platform.win32.Guid.IID;
 import com.sun.jna.platform.win32.Guid.REFIID;
@@ -12,9 +16,18 @@ import com.sun.jna.platform.win32.WinDef.BOOL;
 import com.sun.jna.platform.win32.WinNT.HRESULT;
 import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.ptr.PointerByReference;
+import com.sun.jna.win32.StdCallLibrary.StdCallCallback;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -26,6 +39,8 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 	private static final int E_MULTIMEDIA = 1;
 	private static final long START_TIMEOUT_SECONDS = 3L;
 	private static final long SESSION_POLL_INTERVAL_MILLIS = 50L;
+	private static final long SESSION_RESCAN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
+	private static final long CLOSE_TIMEOUT_MILLIS = 1000L;
 
 	private static final CLSID CLSID_MM_DEVICE_ENUMERATOR =
 		new CLSID("{BCDE0395-E52F-467C-8E3D-C4579291692E}");
@@ -37,9 +52,13 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		new IID("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}");
 	private static final IID IID_ISIMPLE_AUDIO_VOLUME =
 		new IID("{87CE5498-68D6-44E5-9215-6DA47EF883D8}");
+	private static final IID IID_IUNKNOWN = new IID("{00000000-0000-0000-C000-000000000046}");
+	private static final IID IID_IAUDIO_SESSION_NOTIFICATION =
+		new IID("{641DD20B-4D41-49CC-ABA3-174B9477BB08}");
 
 	private final AtomicBoolean running = new AtomicBoolean();
 	private final CountDownLatch initialized = new CountDownLatch(1);
+	private final CountDownLatch stopped = new CountDownLatch(1);
 	private volatile Throwable initializationFailure;
 	private Thread worker;
 
@@ -97,6 +116,9 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		boolean startupCompleted = false;
 		AudioSessionManager2 sessionManager = null;
 		SimpleAudioVolume defaultVolume = null;
+		SessionNotification notification = null;
+		boolean notificationRegistered = false;
+		SessionCache sessions = new SessionCache();
 
 		try
 		{
@@ -106,14 +128,34 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 
 			sessionManager = createSessionManager();
 			defaultVolume = createAndMuteDefaultSession(sessionManager);
+			int processId = Kernel32.INSTANCE.GetCurrentProcessId();
+			notification = new SessionNotification(processId);
+			notificationRegistered = !failed(sessionManager.registerSessionNotification(notification.getPointer()));
+			if (!notificationRegistered)
+			{
+				// Preserve the former discovery latency if this audio endpoint cannot deliver notifications.
+				log.debug("Windows audio session notifications unavailable; using process session polling");
+			}
+			// GetCount also starts delivery of session notifications. Scan after registering to close the discovery race.
+			boolean enumerated = cacheProcessSessions(sessionManager, processId, sessions);
+			boolean notificationsReady = notificationRegistered && enumerated;
 
 			startupCompleted = true;
 			initialized.countDown();
 
-			int processId = Kernel32.INSTANCE.GetCurrentProcessId();
+			long nextRescan = System.nanoTime() + SESSION_RESCAN_INTERVAL_NANOS;
 			while (running.get())
 			{
-				muteProcessSessions(sessionManager, processId);
+				notification.drainInto(sessions);
+				long now = System.nanoTime();
+				if (!notificationsReady || notification.takeRescanRequest() || now - nextRescan >= 0)
+				{
+					enumerated = cacheProcessSessions(sessionManager, processId, sessions);
+					notificationsReady = notificationRegistered && enumerated;
+					nextRescan = now + SESSION_RESCAN_INTERVAL_NANOS;
+				}
+				// Most processes own just one or two sessions. Already-muted sessions perform no SetMute call.
+				sessions.enforceMute();
 				sleepUntilNextPoll();
 			}
 		}
@@ -131,11 +173,47 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		finally
 		{
 			initialized.countDown();
-			release(defaultVolume);
-			release(sessionManager);
-			if (comInitialized)
+			try
 			{
-				Ole32.INSTANCE.CoUninitialize();
+				if (notification != null)
+				{
+					notification.stop();
+					if (notificationRegistered)
+					{
+						if (failed(sessionManager.unregisterSessionNotification(notification.getPointer())))
+						{
+							log.debug("Windows audio notification cleanup deferred to the audio endpoint");
+						}
+					}
+				}
+			}
+			finally
+			{
+				if (notification != null)
+				{
+					notification.releasePending();
+					notification.releaseReference();
+				}
+				sessions.close();
+				try
+				{
+					release(defaultVolume);
+				}
+				finally
+				{
+					try
+					{
+						release(sessionManager);
+					}
+					finally
+					{
+						if (comInitialized)
+						{
+							Ole32.INSTANCE.CoUninitialize();
+						}
+						stopped.countDown();
+					}
+				}
 			}
 		}
 	}
@@ -199,12 +277,12 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 	}
 
-	private static void muteProcessSessions(AudioSessionManager2 sessionManager, int processId)
+	private static boolean cacheProcessSessions(AudioSessionManager2 sessionManager, int processId, SessionCache cache)
 	{
 		PointerByReference sessionsReference = new PointerByReference();
 		if (failed(sessionManager.getSessionEnumerator(sessionsReference)))
 		{
-			return;
+			return false;
 		}
 
 		AudioSessionEnumerator sessions = new AudioSessionEnumerator(sessionsReference.getValue());
@@ -213,13 +291,26 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			IntByReference countReference = new IntByReference();
 			if (failed(sessions.getCount(countReference)))
 			{
-				return;
+				return false;
 			}
 
 			for (int index = 0; index < countReference.getValue(); index++)
 			{
-				muteProcessSession(sessions, index, processId);
+				PointerByReference controlReference = new PointerByReference();
+				if (!failed(sessions.getSession(index, controlReference)))
+				{
+					Unknown control = new Unknown(controlReference.getValue());
+					try
+					{
+						cache.accept(readProcessSession(control, processId));
+					}
+					finally
+					{
+						release(control);
+					}
+				}
 			}
+			return true;
 		}
 		finally
 		{
@@ -227,69 +318,395 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 	}
 
-	private static void muteProcessSession(
-		AudioSessionEnumerator sessions,
-		int index,
-		int processId)
+	/** The caller retains ownership of control; QueryInterface references are transferred to the returned session. */
+	private static ProcessSession readProcessSession(Unknown control, int processId)
 	{
-		PointerByReference controlReference = new PointerByReference();
-		if (failed(sessions.getSession(index, controlReference)))
+		PointerByReference control2Reference = new PointerByReference();
+		if (failed(control.QueryInterface(new REFIID(IID_IAUDIO_SESSION_CONTROL_2), control2Reference)))
 		{
-			return;
+			return null;
 		}
 
-		Unknown control = new Unknown(controlReference.getValue());
+		AudioSessionControl2 control2 = new AudioSessionControl2(control2Reference.getValue());
+		SimpleAudioVolume volume = null;
+		boolean retained = false;
 		try
 		{
-			PointerByReference control2Reference = new PointerByReference();
-			if (failed(control.QueryInterface(
-				new REFIID(IID_IAUDIO_SESSION_CONTROL_2),
-				control2Reference)))
+			IntByReference processIdReference = new IntByReference();
+			if (failed(control2.getProcessId(processIdReference)) || processIdReference.getValue() != processId)
 			{
-				return;
+				return null;
 			}
 
-			AudioSessionControl2 control2 =
-				new AudioSessionControl2(control2Reference.getValue());
+			PointerByReference idReference = new PointerByReference();
+			String id;
 			try
 			{
-				IntByReference processIdReference = new IntByReference();
-				if (failed(control2.getProcessId(processIdReference))
-					|| processIdReference.getValue() != processId)
+				if (failed(control2.getSessionInstanceIdentifier(idReference)) || idReference.getValue() == null)
 				{
-					return;
+					return null;
 				}
-
-				muteSessionVolume(control);
+				id = idReference.getValue().getWideString(0);
 			}
 			finally
 			{
-				release(control2);
+				if (idReference.getValue() != null)
+				{
+					Ole32.INSTANCE.CoTaskMemFree(idReference.getValue());
+				}
 			}
+			PointerByReference volumeReference = new PointerByReference();
+			if (failed(control.QueryInterface(new REFIID(IID_ISIMPLE_AUDIO_VOLUME), volumeReference)))
+			{
+				return null;
+			}
+			volume = new SimpleAudioVolume(volumeReference.getValue());
+			ProcessSession result = new NativeProcessSession(id, control2, volume);
+			retained = true;
+			return result;
 		}
 		finally
 		{
-			release(control);
+			if (!retained)
+			{
+				try
+				{
+					release(volume);
+				}
+				finally
+				{
+					release(control2);
+				}
+			}
 		}
 	}
 
-	private static void muteSessionVolume(Unknown control)
+	/** Small, native-independent cache; COM callbacks and the worker may both submit sessions. */
+	static final class SessionCache implements AutoCloseable
 	{
-		PointerByReference volumeReference = new PointerByReference();
-		if (failed(control.QueryInterface(new REFIID(IID_ISIMPLE_AUDIO_VOLUME), volumeReference)))
+		private final Map<String, ProcessSession> sessions = new HashMap<>();
+		private boolean closed;
+
+		synchronized void accept(ProcessSession session)
 		{
-			return;
+			if (session == null)
+			{
+				return;
+			}
+			boolean retained = false;
+			try
+			{
+				if (!closed && !sessions.containsKey(session.id()) && !session.isExpired())
+				{
+					ensureMuted(session);
+					sessions.put(session.id(), session);
+					retained = true;
+				}
+			}
+			catch (RuntimeException ex)
+			{
+				// A new session can disconnect before we acquire it; the fallback scan can discover its replacement.
+			}
+			finally
+			{
+				if (!retained)
+				{
+					closeSession(session);
+				}
+			}
 		}
 
-		SimpleAudioVolume volume = new SimpleAudioVolume(volumeReference.getValue());
-		try
+		synchronized void enforceMute()
 		{
-			volume.setMute(true);
+			Iterator<ProcessSession> iterator = sessions.values().iterator();
+			while (iterator.hasNext())
+			{
+				ProcessSession session = iterator.next();
+				try
+				{
+					if (!session.isExpired())
+					{
+						ensureMuted(session);
+						continue;
+					}
+				}
+				catch (RuntimeException ex)
+				{
+					// Disconnected sessions may fail instead of reporting AudioSessionStateExpired.
+				}
+				iterator.remove();
+				closeSession(session);
+			}
 		}
-		finally
+
+		@Override
+		public synchronized void close()
 		{
-			release(volume);
+			closed = true;
+			for (ProcessSession session : sessions.values())
+			{
+				closeSession(session);
+			}
+			sessions.clear();
 		}
+
+		private static void ensureMuted(ProcessSession session)
+		{
+			if (!session.isMuted())
+			{
+				session.mute();
+			}
+		}
+
+		private static void closeSession(ProcessSession session)
+		{
+			try
+			{
+				session.close();
+			}
+			catch (RuntimeException ex)
+			{
+				log.debug("Could not release an expired process audio session ({})", ex.getClass().getSimpleName());
+			}
+		}
+	}
+
+	interface ProcessSession extends AutoCloseable
+	{
+		String id();
+		boolean isExpired();
+		boolean isMuted();
+		void mute();
+		@Override
+		void close();
+	}
+
+	private static final class NativeProcessSession implements ProcessSession
+	{
+		private final String id;
+		private final AudioSessionControl2 control;
+		private final SimpleAudioVolume volume;
+
+		private NativeProcessSession(String id, AudioSessionControl2 control, SimpleAudioVolume volume)
+		{
+			this.id = id;
+			this.control = control;
+			this.volume = volume;
+		}
+
+		@Override
+		public String id()
+		{
+			return id;
+		}
+
+		@Override
+		public boolean isExpired()
+		{
+			IntByReference state = new IntByReference();
+			requireSuccess(control.getState(state), "Unable to read the process audio session state");
+			return state.getValue() == 2;
+		}
+
+		@Override
+		public boolean isMuted()
+		{
+			IntByReference muted = new IntByReference();
+			requireSuccess(volume.getMute(muted), "Unable to read process audio mute");
+			return muted.getValue() != 0;
+		}
+
+		@Override
+		public void mute()
+		{
+			requireSuccess(volume.setMute(true), "Unable to mute the process audio session");
+		}
+
+		@Override
+		public void close()
+		{
+			try
+			{
+				release(volume);
+			}
+			finally
+			{
+				release(control);
+			}
+		}
+	}
+
+	/** IAudioSessionNotification: an IUnknown vtable followed by OnSessionCreated, all stdcall on Windows. */
+	static final class SessionNotification
+	{
+		// Native COM references are invisible to the Java GC. Retain the Java callbacks until the last Release.
+		private static final Set<SessionNotification> LIVE = ConcurrentHashMap.newKeySet();
+		private final AtomicInteger references = new AtomicInteger(1);
+		private final AtomicBoolean rescanRequested = new AtomicBoolean();
+		private final ConcurrentLinkedQueue<ProcessSession> pending;
+		private final Function<Pointer, ProcessSession> reader;
+		private final AtomicBoolean accepting = new AtomicBoolean(true);
+		private volatile Memory instance;
+		private Memory vtable;
+		private final UnknownVTable.QueryInterfaceCallback queryInterface = (self, iid, result) ->
+		{
+			try
+			{
+				if (result == null)
+				{
+					return new HRESULT(0x80004003); // E_POINTER
+				}
+				result.setValue(Pointer.NULL);
+				if (iid != null && (IID_IUNKNOWN.equals(iid.getValue())
+					|| IID_IAUDIO_SESSION_NOTIFICATION.equals(iid.getValue())))
+				{
+					// The native pointer is initialized before its vtable is exposed. Do not enter a Java monitor here.
+					result.setValue(instance);
+					references.incrementAndGet();
+					return new HRESULT(0);
+				}
+				return new HRESULT(0x80004002); // E_NOINTERFACE
+			}
+			catch (Throwable failure)
+			{
+				return new HRESULT(0x80004005); // E_FAIL; never propagate a Java failure into native code.
+			}
+		};
+		private final UnknownVTable.AddRefCallback addRef = self -> references.incrementAndGet();
+		private final UnknownVTable.ReleaseCallback release = self -> releaseReference();
+		private final SessionCreatedCallback created = (self, control) ->
+		{
+			try
+			{
+				onSessionCreated(control);
+				return new HRESULT(0);
+			}
+			catch (Throwable failure)
+			{
+				return new HRESULT(0x80004005);
+			}
+		};
+
+		SessionNotification(int processId)
+		{
+			this(control -> readProcessSession(new Unknown(control), processId));
+		}
+
+		SessionNotification(Function<Pointer, ProcessSession> reader)
+		{
+			this(reader, new ConcurrentLinkedQueue<>());
+		}
+
+		SessionNotification(Function<Pointer, ProcessSession> reader, ConcurrentLinkedQueue<ProcessSession> pending)
+		{
+			this.reader = reader;
+			this.pending = pending;
+		}
+
+		synchronized Pointer getPointer()
+		{
+			if (instance == null)
+			{
+				vtable = new Memory((long) Native.POINTER_SIZE * 4);
+				vtable.setPointer(0, CallbackReference.getFunctionPointer(queryInterface));
+				vtable.setPointer(Native.POINTER_SIZE, CallbackReference.getFunctionPointer(addRef));
+				vtable.setPointer((long) Native.POINTER_SIZE * 2, CallbackReference.getFunctionPointer(release));
+				vtable.setPointer((long) Native.POINTER_SIZE * 3, CallbackReference.getFunctionPointer(created));
+				instance = new Memory(Native.POINTER_SIZE);
+				instance.setPointer(0, vtable);
+				LIVE.add(this);
+			}
+			return instance;
+		}
+
+		void onSessionCreated(Pointer control)
+		{
+			if (!accepting.get() || control == null)
+			{
+				return;
+			}
+			// Retry discovery within the normal 50ms cadence if acquisition or immediate muting fails.
+			rescanRequested.set(true);
+			// The callback's control is borrowed. reader retains only its own QueryInterface references.
+			ProcessSession session = reader.apply(control);
+			if (session == null)
+			{
+				return;
+			}
+			boolean transferred = false;
+			try
+			{
+				if (!accepting.get())
+				{
+					return;
+				}
+				if (!session.isMuted())
+				{
+					session.mute();
+				}
+				if (accepting.get())
+				{
+					// Never wait for the worker's cache lock: it can be inside a COM call that triggers this callback.
+					pending.add(session);
+					transferred = true;
+					// Stop may have drained the queue just before this insertion. Reclaim only if we still own the item.
+					if (!accepting.get() && pending.remove(session))
+					{
+						transferred = false;
+					}
+				}
+			}
+			finally
+			{
+				if (!transferred)
+				{
+					SessionCache.closeSession(session);
+				}
+			}
+		}
+
+		void drainInto(SessionCache cache)
+		{
+			ProcessSession session;
+			while ((session = pending.poll()) != null)
+			{
+				cache.accept(session);
+			}
+		}
+
+		void releasePending()
+		{
+			ProcessSession session;
+			while ((session = pending.poll()) != null)
+			{
+				SessionCache.closeSession(session);
+			}
+		}
+
+		boolean takeRescanRequest()
+		{
+			return rescanRequested.getAndSet(false);
+		}
+
+		void stop()
+		{
+			accepting.set(false);
+		}
+
+		int releaseReference()
+		{
+			int remaining = references.decrementAndGet();
+			if (remaining == 0)
+			{
+				LIVE.remove(this);
+			}
+			return remaining;
+		}
+	}
+
+	public interface SessionCreatedCallback extends StdCallCallback
+	{
+		HRESULT invoke(Pointer self, Pointer control);
 	}
 
 	private void sleepUntilNextPoll()
@@ -312,6 +729,17 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		if (currentWorker != null)
 		{
 			currentWorker.interrupt();
+			if (currentWorker != Thread.currentThread())
+			{
+				try
+				{
+					stopped.await(CLOSE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+				}
+				catch (InterruptedException ex)
+				{
+					Thread.currentThread().interrupt();
+				}
+			}
 		}
 	}
 
@@ -399,6 +827,18 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				new Object[]{getPointer(), sessionsReference},
 				HRESULT.class);
 		}
+
+		HRESULT registerSessionNotification(Pointer notification)
+		{
+			return (HRESULT) _invokeNativeObject(6,
+				new Object[]{getPointer(), notification}, HRESULT.class);
+		}
+
+		HRESULT unregisterSessionNotification(Pointer notification)
+		{
+			return (HRESULT) _invokeNativeObject(7,
+				new Object[]{getPointer(), notification}, HRESULT.class);
+		}
 	}
 
 	private static class AudioSessionEnumerator extends Unknown
@@ -439,6 +879,18 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				new Object[]{getPointer(), processIdReference},
 				HRESULT.class);
 		}
+
+		HRESULT getState(IntByReference state)
+		{
+			return (HRESULT) _invokeNativeObject(3,
+				new Object[]{getPointer(), state}, HRESULT.class);
+		}
+
+		HRESULT getSessionInstanceIdentifier(PointerByReference identifier)
+		{
+			return (HRESULT) _invokeNativeObject(13,
+				new Object[]{getPointer(), identifier}, HRESULT.class);
+		}
 	}
 
 	private static class SimpleAudioVolume extends Unknown
@@ -454,6 +906,12 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				5,
 				new Object[]{getPointer(), new BOOL(muted), Pointer.NULL},
 				HRESULT.class);
+		}
+
+		HRESULT getMute(IntByReference muted)
+		{
+			return (HRESULT) _invokeNativeObject(6,
+				new Object[]{getPointer(), muted}, HRESULT.class);
 		}
 	}
 }

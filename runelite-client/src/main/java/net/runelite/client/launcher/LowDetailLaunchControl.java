@@ -15,6 +15,7 @@ import net.runelite.client.plugins.lowmemory.LowMemoryPlugin;
 public final class LowDetailLaunchControl
 {
 	private static final String LOW_DETAIL = "lowDetail";
+	private static final String HIDE_LOWER_PLANES = "hideLowerPlanes";
 
 	private LowDetailLaunchControl()
 	{
@@ -64,6 +65,7 @@ public final class LowDetailLaunchControl
 		Runnable configure = () ->
 		{
 			configManager.setConfiguration(LowMemoryConfig.GROUP, LOW_DETAIL, true);
+			configManager.setConfiguration(LowMemoryConfig.GROUP, HIDE_LOWER_PLANES, true);
 			pluginManager.setPluginEnabled(lowMemoryPlugin, true);
 			try
 			{

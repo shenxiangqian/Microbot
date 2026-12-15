@@ -12,6 +12,7 @@ import net.runelite.client.config.ConfigItem;
 public interface ConsoleCustomizerConfig extends Config
 {
 	String GROUP = "consolecustomizer";
+	String DEFAULT_FILTER_KEYWORDS = "[WebWalk]\n[Walker]\nFailed to load exit portal config";
 
 	@ConfigItem(
 		keyName = "showLogLevel",
@@ -21,7 +22,7 @@ public interface ConsoleCustomizerConfig extends Config
 	)
 	default boolean showLogLevel()
 	{
-		return false;
+		return true;
 	}
 
 	@ConfigItem(
@@ -43,18 +44,18 @@ public interface ConsoleCustomizerConfig extends Config
 	)
 	default boolean filterEnabled()
 	{
-		return false;
+		return true;
 	}
 
 	@ConfigItem(
 		keyName = "filterKeywords",
 		name = "过滤关键词",
-		description = "每行一个关键词，忽略空行和首尾空格；正文或异常堆栈包含任意关键词就隐藏整条日志，不使用正则表达式",
+		description = "每行一个关键词，忽略空行和首尾空格；留空时使用默认关键词；正文或异常堆栈包含任意关键词就隐藏整条日志，不使用正则表达式",
 		position = 3
 	)
 	default String filterKeywords()
 	{
-		return "";
+		return DEFAULT_FILTER_KEYWORDS;
 	}
 
 	@ConfigItem(

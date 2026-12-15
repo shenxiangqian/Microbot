@@ -10,11 +10,11 @@
 
 ## 启动顺序
 
-1. 包装入口设置进程内标记 `microbot.external-plugins.defer-startup=true`，保留原启动参数解析。
+1. 包装入口设置进程内标记 `microbot.external-plugins.defer-startup=true`，并通过 `StartupPolicyLaunchControl` 准备本次启动策略：归一化 `--noupdate`、替换 RuneLite `--sessionfile`，在引导器执行期间跳过 Microbot 在线目录初始化。
 2. 自定义 `MicrobotBootstrap` 创建原 `RuneLiteModule`，通过附加的 `DeferredExternalPluginsModule` 将两个原管理器类型绑定到自己的子类，然后调用原 `RuneLite.start()`，不复制核心启动流程。
-3. `DeferredMicrobotPluginManager` 重写 `loadSideLoadPlugins()`，把整个父类方法作为回调交给协调器；此时只登记，不执行父类方法。
+3. `DeferredMicrobotPluginManager.init()` 在启动策略生效期间直接返回，跳过在线 manifest 和 GitHub releases 获取；其 `loadSideLoadPlugins()` 把整个父类加载方法作为回调交给协调器，此时只登记，不加载 JAR。
 4. 原客户端完成内置插件启动、关闭启动界面、显示主窗口并解除游戏引擎的启动阻塞。
-5. 包装入口应用 `--index`、FPS、Low Detail 和 Jagex 角色选择等已有操作。
+5. 引导器返回后解除在线目录初始化的启动限制，包装入口继续应用 `--index`、FPS、Low Detail 和 Jagex 角色选择等已有操作。此时不自动补跑在线目录初始化。
 6. `DeferredExternalPluginsLaunchControl` 同时确认主窗口可见、游戏线程有响应且游戏状态已离开 `UNKNOWN`/`STARTING`；不要求登录游戏。
 7. 协调器在后台执行已登记的父类启动方法，原加载器继续在其生命周期工作线程中加载 JAR。父类原有的私有 metadata 状态也在原来的位置更新，不反射修改字段。
 8. 初次加载完成后释放统一的启动完成通知，工具栏和 `--script` 再继续运行。
@@ -23,6 +23,30 @@
 
 直接使用上游 `RuneLite.main()`、没有设置延期标记时，保留原来的加载路径。正式发行包的入口仍然是 `MicrobotLauncher`。
 
+## 启动阶段的在线工作策略
+
+通过正式入口启动时固定采用以下策略，不新增用户启动开关，也不修改 `RuneLite.java` 中原有的方法调用：
+
+- **RuneLite 账号会话**：在本次进程独立的临时目录下选取一个尚不存在的 `session` 文件路径，作为传给引导器的 `--sessionfile`。原 `SessionManager.loadSession()` 仍被调用，但因该文件不存在而立即返回，不读取默认 `.runelite/session`，也不验证旧 RuneLite 账号会话。已有 `--sessionfile` 参数及其值会被明确替换，以始终遵循这项策略。
+- **Microbot 在线插件目录**：已有的管理器子类重写 `init()`，仅在引导器启动范围内跳过父类在线初始化。`MicrobotBootstrap.start()` 返回或异常退出后解除限制；之后在 Plugin Hub 手动刷新仍可调用原 `init()` 联网。没有自动后台补拉目录；刷新前在线目录和更新信息尚未加载。本地配置、已安装的本地 JAR 及其延期加载流程继续保留。
+- **RuneLite 安装器更新**：转发参数包含且只补入必要的 `--noupdate`。已有开关不重复添加，原 `Updater.update()` 仍保留调用，但不会执行实际安装器升级。前面的系统、进程和版本判断仍可能运行。
+
+RuneLite 账号会话与 Jagex 游戏登录的 `--session-id` 是两套独立机制。这里更换的是 RuneLite `sessionfile`，不会改写 Jagex 参数或默认凭据文件，也不会把其他本地配置和缓存改到临时目录。
+
+临时目录在客户端成功启动后保留到进程退出。如果用户在本次运行中手动登录 RuneLite 账号，会话只保存到本次临时 `session`；不会写回默认 session 文件，下次启动仍从新的临时路径开始。启动失败时立即清理本次私有目录及文件，正常退出时清理本次私有文件，不删除用户原有 session。
+
+参数归一化支持原 `--sessionfile` 的独立值和等号写法，保留 `--` 参数分隔符及其后的内容；不会把分隔符之后的文本当作启动选项重写。处理日志只报告策略状态，不记录会话文件内容、Jagex session 或代理凭据。
+
+该策略只减少上述启动阶段的工作，不是全客户端离线模式。游戏资源、运行时配置、代理检测、Jagex API，以及之后主动执行的在线操作仍可能联网；也不保证特定 CPU 降幅。核心插件扫描、构造和配置加载仍由原生命周期执行。
+
+启动策略的定向测试：
+
+```powershell
+.\gradlew.bat :client:runUnitTests --tests net.runelite.client.launcher.StartupPolicyLaunchControlTest --tests net.runelite.client.MicrobotLauncherTest --tests net.runelite.client.MicrobotBootstrapTest --tests net.runelite.client.plugins.microbot.externalplugins.DeferredMicrobotPluginManagerTest
+```
+
+测试覆盖真实 `SessionManager` 在空会话路径下不进行账户验证、参数归一化和临时路径清理、原配置选择继续转发、启动后恢复在线初始化，以及本地 JAR 继续使用原加载器。
+
 ## 防止其他入口提前加载
 
 初次延期加载完成前，重新扫描、导入、重载等操作等待同一个完成通知，不在生命周期工作线程中阻塞等待。上游 `MicrobotPluginManager` 和 `LocalPluginsPanel` 继续注入原来的 `LivePluginManager` 类型，但实际实例是继承它的 `DeferredLivePluginManager`，由子类的重写方法统一门控，无需修改上游调用处。自定义工具栏也复用同一协调器。
@@ -30,7 +54,7 @@
 | 原注入类型 | 实际实例 | 职责 |
 | --- | --- | --- |
 | `LivePluginManager` | `DeferredLivePluginManager` | 重写外部操作入口，将真正操作交给父类 |
-| `MicrobotPluginManager` | `DeferredMicrobotPluginManager` | 延后执行整个父类启动加载方法 |
+| `MicrobotPluginManager` | `DeferredMicrobotPluginManager` | 启动期间跳过在线 `init()`，并延后执行整个父类 JAR 启动加载方法 |
 
 原类型与子类类型必须解析为同一单例。子类通过显式的 `super` 方法回调连接加载、监控及关闭流程，避免协调器调用虚方法后再次进入自身造成递归。Guice 集成测试覆盖循环依赖、单例、未修改的本地插件面板注入及真实原加载器行为。
 
@@ -69,13 +93,14 @@
 
 涉及源码：
 
-- `MicrobotLauncher.java`：开启延期并在已有启动参数应用后触发就绪检查。
+- `MicrobotLauncher.java`：准备启动策略、开启延期，并在已有启动参数应用后触发就绪检查。
+- `launcher/StartupPolicyLaunchControl.java`：归一化更新和 RuneLite session 参数，管理在线初始化限制与本次临时 session 的生命周期。
 - `MicrobotBootstrap.java`：维护启动参数解析及创建注入器的引导层，复用原 HTTP 客户端构建、原模块和原核心启动方法。
 - `launcher/DeferredExternalPluginsModule.java`：只负责将两个原管理器类型绑定到子类单例。
 - `launcher/DeferredExternalPluginsLaunchControl.java`：主窗口和引擎就绪、超时及关闭取消。
 - `plugins/microbot/externalplugins/DeferredExternalPluginCoordinator.java`：独立管理初次加载完成通知、操作排队、保存状态恢复与取消，转发原加载器功能。
 - `plugins/microbot/externalplugins/DeferredLivePluginManager.java`：继承原加载器，重写操作入口及生命周期衔接。
-- `plugins/microbot/externalplugins/DeferredMicrobotPluginManager.java`：继承原管理器，只重写启动加载入口。
+- `plugins/microbot/externalplugins/DeferredMicrobotPluginManager.java`：继承原管理器，重写启动期间的在线 `init()` 和 JAR 启动加载入口；后续手动刷新仍可调用父类在线初始化。
 - `plugins/microbot/externalplugins/LivePluginManager.java`：保持原版，负责原有 JAR 加载、缓存、兼容性检查和热更新。
 - `plugins/microbot/externalplugins/MicrobotPluginManager.java`：保持原版，由子类延后调用其原启动方法。
 - `plugins/microbot/minimaltoolbar/ExternalScriptLaunchController.java`：等待初次加载再消费启动请求。
@@ -83,7 +108,7 @@
 
 `RuneLite.java` 和 `PluginManager.java` 保持原生命周期语义，不把整个插件启动函数搬到后台，也不采用强制终止线程处理不合作的插件。
 
-验证时覆盖启动引导选项兼容、Guice 子类替换、独立协调器、原加载器、Plugin Hub 管理、本地插件面板、启动就绪检查和工具栏交接。原有上游测试不再需要适配协调器依赖。
+验证时覆盖启动引导选项兼容、参数归一化及 `--` 分隔、默认 session 保留、临时 session 清理、在线初始化限制解除、Guice 子类替换、独立协调器、原加载器、Plugin Hub 管理、本地插件面板、启动就绪检查和工具栏交接。原有上游测试不再需要适配协调器依赖。
 
 升级上游时，重点同步 `RuneLite.main()` 中的参数解析和引导步骤。自定义引导器没有复制 TLS/HTTP 实现或 `RuneLite.start()`；命令行兼容契约测试用于及时发现新增、删除或变更的选项。它使用编译期类型和公开/同包 API，不依赖私有字段反射或运行时注入。
 

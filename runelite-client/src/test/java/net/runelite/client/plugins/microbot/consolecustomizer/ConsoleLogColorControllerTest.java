@@ -5,8 +5,11 @@ import java.awt.BorderLayout;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
+import javax.swing.SwingUtilities;
+import javax.swing.plaf.basic.BasicTextAreaUI;
 import javax.swing.plaf.TextUI;
 import javax.swing.text.BadLocationException;
+import javax.swing.text.PlainDocument;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -33,6 +36,27 @@ public class ConsoleLogColorControllerTest
 	public void tearDown()
 	{
 		controller.stop();
+	}
+
+	@Test
+	public void tracksDocumentAndUiReplacementWithoutPolling() throws Exception
+	{
+		PlainDocument replacement = new PlainDocument();
+		SwingUtilities.invokeAndWait(() ->
+		{
+			controller.start();
+			clientUi.textArea.setDocument(replacement);
+			clientUi.textArea.setUI(new BasicTextAreaUI());
+		});
+		assertTrue(clientUi.textArea.getUI() instanceof ColoredConsoleTextAreaUI);
+		registry.record("new document warning\n", Level.WARN);
+		replacement.insertString(0, "new document warning\n", null);
+		assertSame(Level.WARN, registry.segmentAt(0, 1).getLevel());
+		SwingUtilities.invokeAndWait(controller::stop);
+		assertSame(BasicTextAreaUI.class, clientUi.textArea.getUI().getClass());
+		assertEquals(0, clientUi.textArea.getPropertyChangeListeners("document").length);
+		clientUi.textArea.setUI(new BasicTextAreaUI());
+		assertSame(BasicTextAreaUI.class, clientUi.textArea.getUI().getClass());
 	}
 
 	@Test

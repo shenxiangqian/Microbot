@@ -4,6 +4,7 @@ import java.awt.BorderLayout;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
+import javax.swing.SwingUtilities;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -55,6 +56,40 @@ public class ConsoleTextWrapControllerTest
 		assertEquals(
 			originalPolicy,
 			clientUi.scrollPane.getHorizontalScrollBarPolicy());
+	}
+
+	@Test
+	public void replacesTheConsoleTextAreaAndRestoresBothInstances() throws Exception
+	{
+		JTextArea replacement = new JTextArea();
+		SwingUtilities.invokeAndWait(() ->
+		{
+			controller.start();
+			clientUi.scrollPane.setViewportView(replacement);
+		});
+		SwingUtilities.invokeAndWait(() -> { });
+		assertFalse(clientUi.textArea.getLineWrap());
+		assertTrue(replacement.getLineWrap());
+		assertTrue(replacement.getWrapStyleWord());
+		SwingUtilities.invokeAndWait(controller::stop);
+		assertFalse(replacement.getLineWrap());
+		assertEquals(0, replacement.getPropertyChangeListeners("lineWrap").length);
+	}
+
+	@Test
+	public void reactsToSettingChangesAndStopsEnforcingAfterDisable()
+	{
+		controller.start();
+		clientUi.textArea.setLineWrap(false);
+		clientUi.textArea.setWrapStyleWord(false);
+		clientUi.scrollPane.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_ALWAYS);
+		assertTrue(clientUi.textArea.getLineWrap());
+		assertTrue(clientUi.textArea.getWrapStyleWord());
+		assertEquals(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER,
+			clientUi.scrollPane.getHorizontalScrollBarPolicy());
+		controller.stop();
+		clientUi.textArea.setLineWrap(false);
+		assertFalse(clientUi.textArea.getLineWrap());
 	}
 
 	@Test

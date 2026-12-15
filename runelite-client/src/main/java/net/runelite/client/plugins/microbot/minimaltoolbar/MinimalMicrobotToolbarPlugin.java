@@ -10,21 +10,26 @@ import javax.inject.Provider;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ExternalPluginsChanged;
 import net.runelite.client.events.PluginChanged;
+import net.runelite.client.events.ProfileChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.microbot.ScriptStarted;
 import net.runelite.client.plugins.microbot.ui.MicrobotPluginListPanel;
 import net.runelite.client.ui.ClientUI;
 
 @PluginDescriptor(
 	name = PluginDescriptor.Default + "Minimal Microbot Toolbar",
 	description = "Hides nonessential Microbot toolbar buttons",
-	version = "1.0.3",
+	version = "1.0.4",
 	enabledByDefault = true
 )
 public class MinimalMicrobotToolbarPlugin extends Plugin
 {
-	private static final int REFRESH_INTERVAL_MS = 250;
+	// Pause can be changed through the script API without a lifecycle event.
+	// Poll only while managing a script or still discovering the toolbar.
+	private static final int FALLBACK_INTERVAL_MS = 2_000;
 
 	@Inject
 	private ClientUI clientUI;
@@ -42,8 +47,10 @@ public class MinimalMicrobotToolbarPlugin extends Plugin
 	private ExternalScriptListVisibilityController
 		externalScriptListVisibilityController;
 	private MicrobotPluginListPanel pluginListPanel;
-	private Timer refreshTimer;
+	private Timer fallbackTimer;
 	private volatile boolean running;
+	private volatile long lifecycleGeneration;
+	private boolean stateRefreshQueued;
 
 	public MinimalMicrobotToolbarPlugin()
 	{
@@ -53,27 +60,42 @@ public class MinimalMicrobotToolbarPlugin extends Plugin
 	protected void startUp()
 	{
 		running = true;
-		SwingUtilities.invokeLater(this::startRefreshTimer);
+		long generation = ++lifecycleGeneration;
+		onEdt(() ->
+		{
+			if (running && generation == lifecycleGeneration)
+			{
+				startControllers();
+			}
+		});
 	}
 
 	@Override
 	protected void shutDown()
 	{
 		running = false;
-		SwingUtilities.invokeLater(this::stopRefreshTimer);
+		long generation = ++lifecycleGeneration;
+		onEdt(() ->
+		{
+			if (!running && generation == lifecycleGeneration)
+			{
+				stopControllers();
+			}
+		});
 	}
 
-	private void startRefreshTimer()
+	private void startControllers()
 	{
-		if (!running)
+		// A stop/start pair may overtake a queued callback from an older run.
+		if (visibilityController != null)
 		{
-			return;
+			stopControllers();
 		}
 
 		if (visibilityController == null)
 		{
 			visibilityController = new ToolbarVisibilityController(
-				scriptControlToolbar.getComponent());
+				scriptControlToolbar.getComponent(), this::updateFallbackTimer);
 		}
 		if (externalScriptListVisibilityController == null)
 		{
@@ -84,23 +106,21 @@ public class MinimalMicrobotToolbarPlugin extends Plugin
 				pluginListPanel);
 		}
 		scriptLaunchController.initialize();
-
-		if (refreshTimer == null)
+		Component root = clientUI.getFrame();
+		if (root != null)
 		{
-			refreshTimer = new Timer(REFRESH_INTERVAL_MS, event -> refreshToolbar());
-			refreshTimer.setRepeats(true);
+			visibilityController.apply(root);
 		}
-
-		refreshToolbar();
-		refreshTimer.start();
+		updateFallbackTimer();
 	}
 
-	private void stopRefreshTimer()
+	private void stopControllers()
 	{
-		if (refreshTimer != null)
+		stateRefreshQueued = false;
+		if (fallbackTimer != null)
 		{
-			refreshTimer.stop();
-			refreshTimer = null;
+			fallbackTimer.stop();
+			fallbackTimer = null;
 		}
 
 		scriptLaunchController.shutDown();
@@ -124,25 +144,115 @@ public class MinimalMicrobotToolbarPlugin extends Plugin
 	@Subscribe
 	public void onPluginChanged(PluginChanged event)
 	{
-		scriptLaunchController.onPluginChanged(event);
+		long generation = lifecycleGeneration;
+		onEdt(() ->
+		{
+			if (running && generation == lifecycleGeneration)
+			{
+				scriptLaunchController.onPluginChanged(event);
+				requestStateRefresh();
+			}
+		});
 	}
 
-	private void refreshToolbar()
+	@Subscribe
+	public void onScriptStarted(ScriptStarted event)
+	{
+		queueStateRefresh();
+	}
+
+	@Subscribe
+	public void onExternalPluginsChanged(ExternalPluginsChanged event)
+	{
+		queueStateRefresh();
+	}
+
+	@Subscribe
+	public void onProfileChanged(ProfileChanged event)
+	{
+		queueStateRefresh();
+	}
+
+	private void queueStateRefresh()
+	{
+		long generation = lifecycleGeneration;
+		onEdt(() ->
+		{
+			if (running && generation == lifecycleGeneration)
+			{
+				requestStateRefresh();
+			}
+		});
+	}
+
+	private void requestStateRefresh()
+	{
+		if (!running || stateRefreshQueued)
+		{
+			return;
+		}
+		stateRefreshQueued = true;
+		long generation = lifecycleGeneration;
+		SwingUtilities.invokeLater(() ->
+		{
+			if (!running || generation != lifecycleGeneration)
+			{
+				return;
+			}
+			stateRefreshQueued = false;
+			scriptLaunchController.synchronizeState();
+			updateFallbackTimer();
+		});
+	}
+
+	private void updateFallbackTimer()
+	{
+		boolean needed = running && visibilityController != null
+			&& (!visibilityController.isDiscovered()
+				|| scriptLaunchController.getCurrentPlugin() != null);
+		if (!needed)
+		{
+			if (fallbackTimer != null)
+			{
+				fallbackTimer.stop();
+			}
+			return;
+		}
+		if (fallbackTimer == null)
+		{
+			fallbackTimer = new Timer(FALLBACK_INTERVAL_MS, event -> pollUnobservedState());
+			fallbackTimer.setCoalesce(true);
+		}
+		fallbackTimer.start();
+	}
+
+	private void pollUnobservedState()
 	{
 		if (!running || visibilityController == null)
 		{
 			return;
 		}
+		if (!visibilityController.isDiscovered())
+		{
+			visibilityController.retryDiscovery(clientUI.getFrame());
+		}
+		if (scriptLaunchController.getCurrentPlugin() != null)
+		{
+			// This reads active/pause state; it never traverses the Swing tree.
+			scriptLaunchController.synchronizeState();
+		}
+		updateFallbackTimer();
+	}
 
-		Component root = clientUI.getFrame();
-		if (root != null)
+	private static void onEdt(Runnable action)
+	{
+		if (SwingUtilities.isEventDispatchThread())
 		{
-			visibilityController.apply(root);
+			action.run();
 		}
-		if (externalScriptListVisibilityController != null)
+		else
 		{
-			externalScriptListVisibilityController.apply();
+			SwingUtilities.invokeLater(action);
 		}
-		scriptLaunchController.synchronizeState();
 	}
 }

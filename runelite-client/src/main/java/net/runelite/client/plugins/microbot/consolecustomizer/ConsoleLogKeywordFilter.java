@@ -24,16 +24,15 @@ final class ConsoleLogKeywordFilter
 
 	void update(boolean enabled, String keywords, boolean caseSensitive)
 	{
+		String effectiveKeywords = keywords == null || keywords.isBlank()
+			? ConsoleCustomizerConfig.DEFAULT_FILTER_KEYWORDS : keywords;
 		Set<String> parsedKeywords = new LinkedHashSet<>();
-		if (keywords != null)
+		for (String line : effectiveKeywords.split("\\R"))
 		{
-			for (String line : keywords.split("\\R"))
+			String keyword = line.trim();
+			if (!keyword.isEmpty())
 			{
-				String keyword = line.trim();
-				if (!keyword.isEmpty())
-				{
-					parsedKeywords.add(caseSensitive ? keyword : keyword.toLowerCase(Locale.ROOT));
-				}
+				parsedKeywords.add(caseSensitive ? keyword : keyword.toLowerCase(Locale.ROOT));
 			}
 		}
 		settings = new Settings(enabled, caseSensitive, List.copyOf(parsedKeywords));

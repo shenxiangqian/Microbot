@@ -20,6 +20,7 @@ import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.plugins.microbot.Script;
 import net.runelite.client.plugins.microbot.externalplugins.PluginResources;
+import net.runelite.client.plugins.microbot.shortestpath.ShortestPathPlugin;
 import net.runelite.client.ui.overlay.Overlay;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.ui.overlay.OverlayPosition;
@@ -92,7 +93,7 @@ final class ScriptOverlayLocator
 
 		for (Plugin plugin : pluginManager.getPlugins())
 		{
-			if (!pluginManager.isPluginActive(plugin))
+			if (!isScriptOwnerCandidate(plugin))
 			{
 				continue;
 			}
@@ -117,13 +118,20 @@ final class ScriptOverlayLocator
 	{
 		for (Plugin plugin : pluginManager.getPlugins())
 		{
-			if (pluginManager.isPluginActive(plugin)
+			if (isScriptOwnerCandidate(plugin)
 				&& containsScript(plugin, script))
 			{
 				return plugin;
 			}
 		}
 		return null;
+	}
+
+	private boolean isScriptOwnerCandidate(Plugin plugin)
+	{
+		// Web Walker's service loop stays alive without a user script or a path to draw.
+		// Visibility and alwaysOn flags do not distinguish services from user scripts.
+		return !(plugin instanceof ShortestPathPlugin) && pluginManager.isPluginActive(plugin);
 	}
 
 	private static Script findRunningScript(Plugin plugin)

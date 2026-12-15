@@ -7,6 +7,7 @@ import org.junit.Test;
 
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 public class LowDetailLaunchControlTest
 {
@@ -22,8 +23,22 @@ public class LowDetailLaunchControlTest
 
 		var ordered = inOrder(configManager, pluginManager);
 		ordered.verify(configManager).setConfiguration("lowmemory", "lowDetail", true);
+		ordered.verify(configManager).setConfiguration("lowmemory", "hideLowerPlanes", true);
 		ordered.verify(pluginManager).setPluginEnabled(lowMemoryPlugin, true);
 		ordered.verify(pluginManager).startPlugin(lowMemoryPlugin, false);
 		ordered.verify(configManager).sendConfig();
+	}
+
+	@Test
+	public void absentFlagPreservesSavedDetailSettings() throws Exception
+	{
+		ConfigManager configManager = mock(ConfigManager.class);
+		PluginManager pluginManager = mock(PluginManager.class);
+		LowMemoryPlugin lowMemoryPlugin = mock(LowMemoryPlugin.class);
+
+		LowDetailLaunchControl.apply(LowDetailLaunchArguments.parse(new String[0]),
+			configManager, pluginManager, lowMemoryPlugin);
+
+		verifyNoInteractions(configManager, pluginManager, lowMemoryPlugin);
 	}
 }

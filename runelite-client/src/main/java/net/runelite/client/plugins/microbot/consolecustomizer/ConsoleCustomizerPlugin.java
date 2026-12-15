@@ -15,7 +15,7 @@ import net.runelite.client.plugins.PluginDescriptor;
 @PluginDescriptor(
 	name = PluginDescriptor.Default + "Console Customizer",
 	description = "Customizes the embedded log console",
-	version = "1.1.0",
+	version = "1.2.0",
 	enabledByDefault = true
 )
 public class ConsoleCustomizerPlugin extends Plugin
