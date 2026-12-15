@@ -104,15 +104,14 @@ import static net.runelite.client.plugins.grounditems.config.MenuHighlightMode.*
 	name = "Ground Items",
 	description = "Highlight ground items and/or show price information",
 	tags = {"grand", "exchange", "high", "alchemy", "prices", "highlight", "overlay", "lootbeam"},
-	alwaysOn = true
+	//alwaysOn = true
+		enabledByDefault = false
 )
-public class GroundItemsPlugin extends Plugin
-{
+public class GroundItemsPlugin extends Plugin {
 	private static final String HIGHLIGHT_COLOR_PREFIX = "highlight_";
 
 	@Value
-	static class PriceHighlight
-	{
+	static class PriceHighlight {
 		private final int price;
 		private final Color color;
 	}
@@ -190,21 +189,18 @@ public class GroundItemsPlugin extends Plugin
 	private final Map<WorldPoint, Lootbeam> lootbeams = new HashMap<>();
 
 	public static Table<WorldPoint, Integer, GroundItem> getCollectedGroundItems() {
-		synchronized (collectedGroundItems)
-		{
+		synchronized (collectedGroundItems) {
 			return ImmutableTable.copyOf(collectedGroundItems);
 		}
 	}
 
 	@Provides
-	GroundItemsConfig provideConfig(ConfigManager configManager)
-	{
+	GroundItemsConfig provideConfig(ConfigManager configManager) {
 		return configManager.getConfig(GroundItemsConfig.class);
 	}
 
 	@Override
-	protected void startUp()
-	{
+	protected void startUp() {
 		overlayManager.add(overlay);
 		mouseManager.registerMouseListener(mouseAdapter);
 		keyManager.registerKeyListener(hotkeyListener);
@@ -213,8 +209,7 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Override
-	protected void shutDown()
-	{
+	protected void shutDown() {
 		overlayManager.remove(overlay);
 		mouseManager.unregisterMouseListener(mouseAdapter);
 		keyManager.unregisterKeyListener(hotkeyListener);
@@ -223,28 +218,22 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onConfigChanged(ConfigChanged event)
-	{
-		if (event.getGroup().equals(GroundItemsConfig.GROUP))
-		{
+	public void onConfigChanged(ConfigChanged event) {
+		if (event.getGroup().equals(GroundItemsConfig.GROUP)) {
 			executor.execute(this::reset);
 		}
 	}
 
 	@Subscribe
-	public void onProfileChanged(ProfileChanged profileChanged)
-	{
+	public void onProfileChanged(ProfileChanged profileChanged) {
 		migrate();
 	}
 
-	private void migrate()
-	{
+	private void migrate() {
 		//This was the old "Only show own items" config, which is now obsolete and replaced by ownership filter
 		Boolean onlyShowOwnItems = configManager.getConfiguration(GroundItemsConfig.GROUP, "onlyShowLoot", Boolean.class);
-		if (onlyShowOwnItems != null)
-		{
-			if (onlyShowOwnItems)
-			{
+		if (onlyShowOwnItems != null) {
+			if (onlyShowOwnItems) {
 				//The old behavior maps to 'Drops' in the new dropdown
 				configManager.setConfiguration(GroundItemsConfig.GROUP, GroundItemsConfig.OWNERSHIP_FILTER_MODE, OwnershipFilterMode.DROPS);
 			}
@@ -253,16 +242,14 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onWorldViewUnloaded(WorldViewUnloaded event)
-	{
+	public void onWorldViewUnloaded(WorldViewUnloaded event) {
 		var wv = event.getWorldView();
 		collectedGroundItems.values().removeIf(g -> g.getItemLayer().getWorldView() == wv);
 		lootbeams.values().removeIf(l -> l.getWorldView() == wv.getId());
 	}
 
 	@Subscribe
-	public void onItemSpawned(ItemSpawned itemSpawned)
-	{
+	public void onItemSpawned(ItemSpawned itemSpawned) {
 		TileItem item = itemSpawned.getItem();
 		Tile tile = itemSpawned.getTile();
 		ItemLayer layer = tile.getItemLayer();
@@ -272,29 +259,23 @@ public class GroundItemsPlugin extends Plugin
 		groundItem.setLocation(tile.getWorldLocation());
 		groundItem.setHeight(tile.getItemLayer().getHeight());
 		GroundItem existing = collectedGroundItems.get(tile.getWorldLocation(), item.getId());
-		if (existing != null)
-		{
+		if (existing != null) {
 			existing.setQuantity(existing.getQuantity() + groundItem.getQuantity());
 			// The spawn time remains set at the oldest spawn
 			existing.reset();
-		}
-		else
-		{
+		} else {
 			collectedGroundItems.put(tile.getWorldLocation(), item.getId(), groundItem);
 		}
 
-		if (shouldDisplayItem(config.ownershipFilterMode(), groundItem.getOwnership(), client.getVarbitValue(VarbitID.IRONMAN)))
-		{
+		if (shouldDisplayItem(config.ownershipFilterMode(), groundItem.getOwnership(), client.getVarbitValue(VarbitID.IRONMAN))) {
 			notifyHighlightedItem(groundItem);
 		}
 
 		handleLootbeam(tile.getWorldLocation());
 	}
 
-	void updateItemColor(GroundItem item)
-	{
-		if (item.color != null)
-		{
+	void updateItemColor(GroundItem item) {
+		if (item.color != null) {
 			return;
 		}
 
@@ -307,23 +288,18 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onItemDespawned(ItemDespawned itemDespawned)
-	{
+	public void onItemDespawned(ItemDespawned itemDespawned) {
 		TileItem item = itemDespawned.getItem();
 		Tile tile = itemDespawned.getTile();
 
 		GroundItem groundItem = collectedGroundItems.get(tile.getWorldLocation(), item.getId());
-		if (groundItem == null)
-		{
+		if (groundItem == null) {
 			return;
 		}
 
-		if (groundItem.getQuantity() <= item.getQuantity())
-		{
+		if (groundItem.getQuantity() <= item.getQuantity()) {
 			collectedGroundItems.remove(tile.getWorldLocation(), item.getId());
-		}
-		else
-		{
+		} else {
 			groundItem.setQuantity(groundItem.getQuantity() - item.getQuantity());
 			// When picking up an item when multiple stacks appear on the ground,
 			// it is not known which item is picked up, so we invalidate the spawn
@@ -336,8 +312,7 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onItemQuantityChanged(ItemQuantityChanged itemQuantityChanged)
-	{
+	public void onItemQuantityChanged(ItemQuantityChanged itemQuantityChanged) {
 		TileItem item = itemQuantityChanged.getItem();
 		Tile tile = itemQuantityChanged.getTile();
 		int oldQuantity = itemQuantityChanged.getOldQuantity();
@@ -345,8 +320,7 @@ public class GroundItemsPlugin extends Plugin
 
 		int diff = newQuantity - oldQuantity;
 		GroundItem groundItem = collectedGroundItems.get(tile.getWorldLocation(), item.getId());
-		if (groundItem != null)
-		{
+		if (groundItem != null) {
 			groundItem.setQuantity(groundItem.getQuantity() + diff);
 			groundItem.reset();
 		}
@@ -355,10 +329,8 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onClientTick(ClientTick event)
-	{
-		if (!config.collapseEntries())
-		{
+	public void onClientTick(ClientTick event) {
+		if (!config.collapseEntries()) {
 			return;
 		}
 
@@ -366,19 +338,15 @@ public class GroundItemsPlugin extends Plugin
 		final List<MenuEntryWithCount> newEntries = new ArrayList<>(menuEntries.length);
 
 		outer:
-		for (int i = menuEntries.length - 1; i >= 0; i--)
-		{
+		for (int i = menuEntries.length - 1; i >= 0; i--) {
 			MenuEntry menuEntry = menuEntries[i];
 
 			MenuAction menuType = menuEntry.getType();
 			if (menuType == MenuAction.GROUND_ITEM_FIRST_OPTION || menuType == MenuAction.GROUND_ITEM_SECOND_OPTION
-				|| menuType == MenuAction.GROUND_ITEM_THIRD_OPTION || menuType == MenuAction.GROUND_ITEM_FOURTH_OPTION
-				|| menuType == MenuAction.GROUND_ITEM_FIFTH_OPTION || menuType == MenuAction.EXAMINE_ITEM_GROUND)
-			{
-				for (MenuEntryWithCount entryWCount : newEntries)
-				{
-					if (entryWCount.getEntry().equals(menuEntry))
-					{
+					|| menuType == MenuAction.GROUND_ITEM_THIRD_OPTION || menuType == MenuAction.GROUND_ITEM_FOURTH_OPTION
+					|| menuType == MenuAction.GROUND_ITEM_FIFTH_OPTION || menuType == MenuAction.EXAMINE_ITEM_GROUND) {
+				for (MenuEntryWithCount entryWCount : newEntries) {
+					if (entryWCount.getEntry().equals(menuEntry)) {
 						entryWCount.increment();
 						continue outer;
 					}
@@ -394,8 +362,7 @@ public class GroundItemsPlugin extends Plugin
 		{
 			final MenuEntry entry = e.getEntry();
 			final int count = e.getCount();
-			if (count > 1)
-			{
+			if (count > 1) {
 				entry.setTarget(entry.getTarget() + " x " + count);
 			}
 
@@ -403,8 +370,7 @@ public class GroundItemsPlugin extends Plugin
 		}).toArray(MenuEntry[]::new));
 	}
 
-	private GroundItem buildGroundItem(final ItemLayer layer, final TileItem item)
-	{
+	private GroundItem buildGroundItem(final ItemLayer layer, final TileItem item) {
 		// Collect the data for the item
 		final int itemId = item.getId();
 		final ItemComposition itemComposition = itemManager.getItemComposition(itemId);
@@ -414,60 +380,52 @@ public class GroundItemsPlugin extends Plugin
 		final int visibleTime = item.getVisibleTime() - client.getTickCount();
 
 		final GroundItem groundItem = GroundItem.builder()
-			.id(itemId)
-			.itemId(realItemId)
-			.quantity(item.getQuantity())
-			.itemLayer(layer)
-			.name(itemComposition.getName())
-			.haPrice(alchPrice)
-			.tradeable(itemComposition.isGeTradeable())
-			.ownership(item.getOwnership())
-			.isPrivate(item.isPrivate())
-			.spawnTime(Instant.now())
-			.stackable(itemComposition.isStackable())
-			.despawnTime(Duration.of(despawnTime, RSTimeUnit.GAME_TICKS))
-			.visibleTime(Duration.of(visibleTime, RSTimeUnit.GAME_TICKS))
-			.build();
+				.id(itemId)
+				.itemId(realItemId)
+				.quantity(item.getQuantity())
+				.itemLayer(layer)
+				.name(itemComposition.getName())
+				.haPrice(alchPrice)
+				.tradeable(itemComposition.isGeTradeable())
+				.ownership(item.getOwnership())
+				.isPrivate(item.isPrivate())
+				.spawnTime(Instant.now())
+				.stackable(itemComposition.isStackable())
+				.despawnTime(Duration.of(despawnTime, RSTimeUnit.GAME_TICKS))
+				.visibleTime(Duration.of(visibleTime, RSTimeUnit.GAME_TICKS))
+				.build();
 
 		// Update item price in case it is coins
-		if (realItemId == COINS)
-		{
+		if (realItemId == COINS) {
 			groundItem.setHaPrice(1);
 			groundItem.setGePrice(1);
-		}
-		else
-		{
+		} else {
 			groundItem.setGePrice(itemManager.getItemPrice(realItemId));
 		}
 
 		return groundItem;
 	}
 
-	private void reset()
-	{
+	private void reset() {
 		highlightedItems = new ItemList(Text.fromCSV(config.getHighlightItems()));
 		hiddenItems = new ItemList(Text.fromCSV(config.getHiddenItems()));
 
 		// Cache colors
 		ImmutableList.Builder<PriceHighlight> priceCheckBuilder = ImmutableList.builder();
 
-		if (config.insaneValuePrice() > 0)
-		{
+		if (config.insaneValuePrice() > 0) {
 			priceCheckBuilder.add(new PriceHighlight(config.insaneValuePrice(), config.insaneValueColor()));
 		}
 
-		if (config.highValuePrice() > 0)
-		{
+		if (config.highValuePrice() > 0) {
 			priceCheckBuilder.add(new PriceHighlight(config.highValuePrice(), config.highValueColor()));
 		}
 
-		if (config.mediumValuePrice() > 0)
-		{
+		if (config.mediumValuePrice() > 0) {
 			priceCheckBuilder.add(new PriceHighlight(config.mediumValuePrice(), config.mediumValueColor()));
 		}
 
-		if (config.lowValuePrice() > 0)
-		{
+		if (config.lowValuePrice() > 0) {
 			priceCheckBuilder.add(new PriceHighlight(config.lowValuePrice(), config.lowValueColor()));
 		}
 
@@ -478,14 +436,12 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onMenuEntryAdded(MenuEntryAdded event)
-	{
+	public void onMenuEntryAdded(MenuEntryAdded event) {
 		MenuAction type = MenuAction.of(event.getType());
 		final boolean hotKeyPressed = client.isKeyPressed(KeyCode.KC_SHIFT);
 		if (type == MenuAction.GROUND_ITEM_FIRST_OPTION || type == MenuAction.GROUND_ITEM_SECOND_OPTION ||
-			type == MenuAction.GROUND_ITEM_THIRD_OPTION || type == MenuAction.GROUND_ITEM_FOURTH_OPTION ||
-			type == MenuAction.GROUND_ITEM_FIFTH_OPTION || type == MenuAction.WIDGET_TARGET_ON_GROUND_ITEM)
-		{
+				type == MenuAction.GROUND_ITEM_THIRD_OPTION || type == MenuAction.GROUND_ITEM_FOURTH_OPTION ||
+				type == MenuAction.GROUND_ITEM_FIFTH_OPTION || type == MenuAction.WIDGET_TARGET_ON_GROUND_ITEM) {
 			final int itemId = event.getIdentifier();
 			final int sceneX = event.getActionParam0();
 			final int sceneY = event.getActionParam1();
@@ -504,17 +460,14 @@ public class GroundItemsPlugin extends Plugin
 			final boolean canBeRecolored = groundItem.highlighted || (groundItem.hidden && config.recolorMenuHiddenItems());
 
 			if ((config.itemHighlightMode() == ItemHighlightMode.MENU || config.itemHighlightMode() == ItemHighlightMode.BOTH) &&
-				(canBeRecolored && !groundItem.color.equals(config.defaultColor())))
-			{
+					(canBeRecolored && !groundItem.color.equals(config.defaultColor()))) {
 				final MenuHighlightMode mode = config.menuHighlightMode();
 
-				if (mode == BOTH || mode == OPTION)
-				{
+				if (mode == BOTH || mode == OPTION) {
 					lastEntry.setOption(ColorUtil.prependColorTag(lastEntry.getOption(), groundItem.color));
 				}
 
-				if (mode == BOTH || mode == NAME)
-				{
+				if (mode == BOTH || mode == NAME) {
 					// <col=ff9040>Logs
 					// <col=00ff00>Telekinetic Grab</col><col=ffffff> -> <col=ff9040>Logs
 					String target = lastEntry.getTarget();
@@ -524,84 +477,74 @@ public class GroundItemsPlugin extends Plugin
 				}
 			}
 
-			if (config.showMenuItemQuantities() && groundItem.isStackable() && quantity > 1)
-			{
+			if (config.showMenuItemQuantities() && groundItem.isStackable() && quantity > 1) {
 				lastEntry.setTarget(lastEntry.getTarget() + " (" + quantity + ")");
 			}
 
-			if (groundItem.hidden && !groundItem.highlighted && config.deprioritizeHiddenItems())
-			{
+			if (groundItem.hidden && !groundItem.highlighted && config.deprioritizeHiddenItems()) {
 				lastEntry.setDeprioritized(true);
 			}
-		}
-		else if (hotKeyPressed && type == MenuAction.EXAMINE_ITEM_GROUND)
-		{
+		} else if (hotKeyPressed && type == MenuAction.EXAMINE_ITEM_GROUND) {
 			MenuEntry parent = client.createMenuEntry(-1)
-				.setOption("Color")
-				.setTarget(event.getTarget())
-				.setType(MenuAction.RUNELITE);
+					.setOption("Color")
+					.setTarget(event.getTarget())
+					.setType(MenuAction.RUNELITE);
 			Menu submenu = parent.createSubMenu();
 			final int itemId = event.getIdentifier();
 			Color color = getItemColor(itemId);
 
-			if (color != null)
-			{
+			if (color != null) {
 				submenu.createMenuEntry(-1)
-					.setOption("Reset")
-					.setType(MenuAction.RUNELITE)
-					.onClick(e -> unsetItemColor(itemId));
+						.setOption("Reset")
+						.setType(MenuAction.RUNELITE)
+						.onClick(e -> unsetItemColor(itemId));
 			}
 
 			submenu.createMenuEntry(-1)
-				.setOption("Pick")
-				.setType(MenuAction.RUNELITE)
-				.onClick(e ->
-					SwingUtilities.invokeLater(() ->
-					{
-						RuneliteColorPicker colorPicker = colorPickerManager.create(client,
-							color != null ? color : Color.decode("#FFFFFF"), "Item color", true);
-						colorPicker.setOnClose(c -> setItemColor(itemId, c));
-						colorPicker.setVisible(true);
-					}));
+					.setOption("Pick")
+					.setType(MenuAction.RUNELITE)
+					.onClick(e ->
+							SwingUtilities.invokeLater(() ->
+							{
+								RuneliteColorPicker colorPicker = colorPickerManager.create(client,
+										color != null ? color : Color.decode("#FFFFFF"), "Item color", true);
+								colorPicker.setOnClose(c -> setItemColor(itemId, c));
+								colorPicker.setVisible(true);
+							}));
 
 			var colors = Stream.concat(
-					collectedGroundItems.values().stream()
-						.map(GroundItem::getColor)
-						.filter(Objects::nonNull),
-					// add some default colors
-					Stream.of(Color.RED, Color.GREEN, Color.BLUE, Color.YELLOW, Color.MAGENTA)
-				)
-				.distinct()
-				.limit(5)
-				.collect(Collectors.toList());
+							collectedGroundItems.values().stream()
+									.map(GroundItem::getColor)
+									.filter(Objects::nonNull),
+							// add some default colors
+							Stream.of(Color.RED, Color.GREEN, Color.BLUE, Color.YELLOW, Color.MAGENTA)
+					)
+					.distinct()
+					.limit(5)
+					.collect(Collectors.toList());
 
 			colors.stream()
-				.filter(c -> !c.equals(color))
-				.forEach(c -> submenu.createMenuEntry(-1)
-					.setOption(ColorUtil.prependColorTag("Color", c))
-					.setType(MenuAction.RUNELITE)
-					.onClick(e -> setItemColor(itemId, c)));
+					.filter(c -> !c.equals(color))
+					.forEach(c -> submenu.createMenuEntry(-1)
+							.setOption(ColorUtil.prependColorTag("Color", c))
+							.setType(MenuAction.RUNELITE)
+							.onClick(e -> setItemColor(itemId, c)));
 		}
 	}
 
-	void updateList(String item, boolean hiddenList)
-	{
+	void updateList(String item, boolean hiddenList) {
 		final List<String> hiddenItemSet = new ArrayList<>(Text.fromCSV(config.getHiddenItems()));
 		final List<String> highlightedItemSet = new ArrayList<>(Text.fromCSV(config.getHighlightItems()));
 
-		if (hiddenList)
-		{
+		if (hiddenList) {
 			highlightedItemSet.removeIf(item::equalsIgnoreCase);
-		}
-		else
-		{
+		} else {
 			hiddenItemSet.removeIf(item::equalsIgnoreCase);
 		}
 
 		final List<String> items = hiddenList ? hiddenItemSet : highlightedItemSet;
 
-		if (!items.removeIf(item::equalsIgnoreCase))
-		{
+		if (!items.removeIf(item::equalsIgnoreCase)) {
 			items.add(item);
 		}
 
@@ -609,33 +552,27 @@ public class GroundItemsPlugin extends Plugin
 		config.setHighlightedItem(Text.toCSV(highlightedItemSet));
 	}
 
-	private Color getHighlighted(GroundItem groundItem)
-	{
+	private Color getHighlighted(GroundItem groundItem) {
 		Color itemColor = getItemColor(groundItem.getItemId());
 
 		final int hiddenOrHighlighted = isHiddenOrHighlighted(groundItem);
-		if (hiddenOrHighlighted == HIGHLIGHTED)
-		{
+		if (hiddenOrHighlighted == HIGHLIGHTED) {
 			return itemColor != null ? itemColor : config.highlightedColor();
 		}
 
 		// Explicit hide takes priority over implicit highlight
-		if (hiddenOrHighlighted == HIDDEN)
-		{
+		if (hiddenOrHighlighted == HIDDEN) {
 			return null;
 		}
 
 		// item highlight colors takes priority over price thresholds
-		if (itemColor != null)
-		{
+		if (itemColor != null) {
 			return itemColor;
 		}
 
 		final long price = getValueByMode(groundItem.getGePrice(), groundItem.getHaPrice());
-		for (PriceHighlight highlight : priceChecks)
-		{
-			if (price > highlight.getPrice())
-			{
+		for (PriceHighlight highlight : priceChecks) {
+			if (price > highlight.getPrice()) {
 				return highlight.getColor();
 			}
 		}
@@ -643,8 +580,7 @@ public class GroundItemsPlugin extends Plugin
 		return null;
 	}
 
-	private boolean isHidden(GroundItem groundItem)
-	{
+	private boolean isHidden(GroundItem groundItem) {
 		final int hiddenOrHighlighted = isHiddenOrHighlighted(groundItem);
 		final boolean canBeHidden = groundItem.getGePrice() > 0 || groundItem.isTradeable() || !config.dontHideUntradeables();
 		final boolean underGe = groundItem.getGePrice() < config.getHideUnderValue();
@@ -658,41 +594,33 @@ public class GroundItemsPlugin extends Plugin
 	private static final int HIGHLIGHTED = 1;
 	private static final int HIDDEN = 2;
 
-	private int isHiddenOrHighlighted(GroundItem item)
-	{
+	private int isHiddenOrHighlighted(GroundItem item) {
 		int hl = highlightedItems.matches(item);
-		if (hl == ItemList.EXACT)
-		{
+		if (hl == ItemList.EXACT) {
 			return HIGHLIGHTED;
 		}
 
 		int hi = hiddenItems.matches(item);
-		if (hi == ItemList.EXACT)
-		{
+		if (hi == ItemList.EXACT) {
 			return HIDDEN;
 		}
 
-		if (hl == ItemList.WILDCARD)
-		{
+		if (hl == ItemList.WILDCARD) {
 			return HIGHLIGHTED;
 		}
-		if (hi == ItemList.WILDCARD)
-		{
+		if (hi == ItemList.WILDCARD) {
 			return HIDDEN;
 		}
 
 		return NONE;
 	}
 
-	private Color getItemColor(Color highlighted, boolean hidden)
-	{
-		if (highlighted != null)
-		{
+	private Color getItemColor(Color highlighted, boolean hidden) {
+		if (highlighted != null) {
 			return highlighted;
 		}
 
-		if (hidden)
-		{
+		if (hidden) {
 			return config.hiddenColor();
 		}
 
@@ -700,59 +628,48 @@ public class GroundItemsPlugin extends Plugin
 	}
 
 	@Subscribe
-	public void onFocusChanged(FocusChanged focusChanged)
-	{
-		if (!focusChanged.isFocused())
-		{
+	public void onFocusChanged(FocusChanged focusChanged) {
+		if (!focusChanged.isFocused()) {
 			setHotKeyPressed(false);
 		}
 	}
 
-	private void notifyHighlightedItem(GroundItem item)
-	{
+	private void notifyHighlightedItem(GroundItem item) {
 		final int hiddenOrHighlighted = isHiddenOrHighlighted(item);
 
 		final boolean shouldNotifyHighlighted = config.notifyHighlightedDrops() &&
-			hiddenOrHighlighted == HIGHLIGHTED;
+				hiddenOrHighlighted == HIGHLIGHTED;
 
 		final boolean shouldNotifyTier = config.notifyTier() != HighlightTier.OFF &&
-			getValueByMode(item.getGePrice(), item.getHaPrice()) > config.notifyTier().getValueFromTier(config) &&
-			hiddenOrHighlighted != HIDDEN;
+				getValueByMode(item.getGePrice(), item.getHaPrice()) > config.notifyTier().getValueFromTier(config) &&
+				hiddenOrHighlighted != HIDDEN;
 
 		final String dropType;
-		if (shouldNotifyHighlighted)
-		{
+		if (shouldNotifyHighlighted) {
 			dropType = "highlighted";
-		}
-		else if (shouldNotifyTier)
-		{
+		} else if (shouldNotifyTier) {
 			dropType = "valuable";
-		}
-		else
-		{
+		} else {
 			return;
 		}
 
 		final StringBuilder notificationStringBuilder = new StringBuilder()
-			.append("You received a ")
-			.append(dropType)
-			.append(" drop: ")
-			.append(item.getName());
+				.append("You received a ")
+				.append(dropType)
+				.append(" drop: ")
+				.append(item.getName());
 
-		if (item.getQuantity() > 1)
-		{
+		if (item.getQuantity() > 1) {
 			notificationStringBuilder.append(" (")
-				.append(QuantityFormatter.quantityToStackSize(item.getQuantity()))
-				.append(')');
+					.append(QuantityFormatter.quantityToStackSize(item.getQuantity()))
+					.append(')');
 		}
 
 		notifier.notify(notificationStringBuilder.toString());
 	}
 
-	private long getValueByMode(long gePrice, int haPrice)
-	{
-		switch (config.valueCalculationMode())
-		{
+	private long getValueByMode(long gePrice, int haPrice) {
+		switch (config.valueCalculationMode()) {
 			case GE:
 				return gePrice;
 			case HA:
@@ -762,14 +679,12 @@ public class GroundItemsPlugin extends Plugin
 		}
 	}
 
-	private void handleLootbeam(WorldPoint worldPoint)
-	{
+	private void handleLootbeam(WorldPoint worldPoint) {
 		/*
 		 * Return and remove the lootbeam from this location if lootbeam are disabled
 		 * Lootbeam can be at this location if the config was just changed
 		 */
-		if (!(config.showLootbeamForHighlighted() || config.showLootbeamTier() != HighlightTier.OFF))
-		{
+		if (!(config.showLootbeamForHighlighted() || config.showLootbeamTier() != HighlightTier.OFF)) {
 			removeLootbeam(worldPoint);
 			return;
 		}
@@ -779,10 +694,8 @@ public class GroundItemsPlugin extends Plugin
 		Collection<GroundItem> groundItems = collectedGroundItems.row(worldPoint).values();
 		final OwnershipFilterMode ownershipFilterMode = config.ownershipFilterMode();
 		final int accountType = client.getVarbitValue(VarbitID.IRONMAN);
-		for (GroundItem groundItem : groundItems)
-		{
-			if (!shouldDisplayItem(ownershipFilterMode, groundItem.getOwnership(), accountType))
-			{
+		for (GroundItem groundItem : groundItems) {
+			if (!shouldDisplayItem(ownershipFilterMode, groundItem.getOwnership(), accountType)) {
 				continue;
 			}
 
@@ -792,36 +705,30 @@ public class GroundItemsPlugin extends Plugin
 			 */
 			int hiddenOrHighlight = isHiddenOrHighlighted(groundItem);
 			if (config.showLootbeamForHighlighted()
-				&& hiddenOrHighlight == HIGHLIGHTED)
-			{
+					&& hiddenOrHighlight == HIGHLIGHTED) {
 				addLootbeam(worldPoint,
-					MoreObjects.firstNonNull(getItemColor(groundItem.getItemId()), config.highlightedColor()));
+						MoreObjects.firstNonNull(getItemColor(groundItem.getItemId()), config.highlightedColor()));
 				return;
 			}
 
 			// Explicit hide takes priority over implicit highlight
-			if (hiddenOrHighlight == HIDDEN)
-			{
+			if (hiddenOrHighlight == HIDDEN) {
 				continue;
 			}
 
 			long itemPrice = getValueByMode(groundItem.getGePrice(), groundItem.getHaPrice());
-			if (itemPrice > highestPrice)
-			{
+			if (itemPrice > highestPrice) {
 				highestPrice = itemPrice;
 				highestItem = groundItem;
 			}
 		}
 
-		if (highestItem != null && config.showLootbeamTier() != HighlightTier.OFF)
-		{
-			for (PriceHighlight highlight : priceChecks)
-			{
-				if (highestPrice > highlight.getPrice() && highestPrice > config.showLootbeamTier().getValueFromTier(config))
-				{
+		if (highestItem != null && config.showLootbeamTier() != HighlightTier.OFF) {
+			for (PriceHighlight highlight : priceChecks) {
+				if (highestPrice > highlight.getPrice() && highestPrice > config.showLootbeamTier().getValueFromTier(config)) {
 					// use color from the most expensive item
 					addLootbeam(worldPoint,
-						MoreObjects.firstNonNull(getItemColor(highestItem.getItemId()), highlight.color));
+							MoreObjects.firstNonNull(getItemColor(highestItem.getItemId()), highlight.color));
 					return;
 				}
 			}
@@ -830,60 +737,47 @@ public class GroundItemsPlugin extends Plugin
 		removeLootbeam(worldPoint);
 	}
 
-	private void handleLootbeams()
-	{
-		for (WorldPoint worldPoint : collectedGroundItems.rowKeySet())
-		{
+	private void handleLootbeams() {
+		for (WorldPoint worldPoint : collectedGroundItems.rowKeySet()) {
 			handleLootbeam(worldPoint);
 		}
 	}
 
-	private void removeAllLootbeams()
-	{
-		for (Lootbeam lootbeam : lootbeams.values())
-		{
+	private void removeAllLootbeams() {
+		for (Lootbeam lootbeam : lootbeams.values()) {
 			lootbeam.remove();
 		}
 
 		lootbeams.clear();
 	}
 
-	private void addLootbeam(WorldPoint worldPoint, Color color)
-	{
+	private void addLootbeam(WorldPoint worldPoint, Color color) {
 		Lootbeam lootbeam = lootbeams.get(worldPoint);
-		if (lootbeam == null)
-		{
+		if (lootbeam == null) {
 			lootbeam = new Lootbeam(client, clientThread, worldPoint, color, config.lootbeamStyle());
 			lootbeams.put(worldPoint, lootbeam);
-		}
-		else
-		{
+		} else {
 			lootbeam.setColor(color);
 			lootbeam.setStyle(config.lootbeamStyle());
 		}
 	}
 
-	private void removeLootbeam(WorldPoint worldPoint)
-	{
+	private void removeLootbeam(WorldPoint worldPoint) {
 		Lootbeam lootbeam = lootbeams.remove(worldPoint);
-		if (lootbeam != null)
-		{
+		if (lootbeam != null) {
 			lootbeam.remove();
 		}
 	}
 
-	Color getItemColor(int itemId)
-	{
+	Color getItemColor(int itemId) {
 		return configManager.getConfiguration(GroundItemsConfig.GROUP, HIGHLIGHT_COLOR_PREFIX + itemId, Color.class);
 	}
 
-	void setItemColor(int itemId, Color color)
-	{
+	void setItemColor(int itemId, Color color) {
 		configManager.setConfiguration(GroundItemsConfig.GROUP, HIGHLIGHT_COLOR_PREFIX + itemId, color);
 	}
 
-	void unsetItemColor(int itemId)
-	{
+	void unsetItemColor(int itemId) {
 		configManager.unsetConfiguration(GroundItemsConfig.GROUP, HIGHLIGHT_COLOR_PREFIX + itemId);
 	}
 
@@ -892,10 +786,8 @@ public class GroundItemsPlugin extends Plugin
 	 * Drops    -> self | group
 	 * Takeable -> none | self | group | (if a main then other)
 	 */
-	boolean shouldDisplayItem(OwnershipFilterMode filterMode, int ownership, int accountType)
-	{
-		switch (filterMode)
-		{
+	boolean shouldDisplayItem(OwnershipFilterMode filterMode, int ownership, int accountType) {
+		switch (filterMode) {
 			case DROPS:
 				return ownership == OWNERSHIP_SELF || ownership == OWNERSHIP_GROUP;
 			case TAKEABLE:

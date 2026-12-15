@@ -13,6 +13,8 @@ import javax.swing.JTextArea;
 import javax.swing.plaf.basic.BasicTextAreaUI;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.Element;
+import javax.swing.text.Segment;
+import javax.swing.text.Utilities;
 import javax.swing.text.View;
 import javax.swing.text.WrappedPlainView;
 import net.runelite.client.ui.ColorScheme;
@@ -81,25 +83,7 @@ final class ColoredConsoleTextAreaUI extends BasicTextAreaUI
 			int start,
 			int end) throws BadLocationException
 		{
-			float nextX = x;
-			int offset = start;
-			while (offset < end)
-			{
-				ConsoleLogColorRegistry.ColorSegment segment =
-					colorRegistry.segmentAt(offset, end);
-				graphics.setColor(colorFor(
-					segment.getLevel(),
-					defaultColor()));
-				int segmentEnd = Math.max(offset + 1, segment.getEnd());
-				nextX = super.drawUnselectedText(
-					graphics,
-					nextX,
-					y,
-					offset,
-					segmentEnd);
-				offset = segmentEnd;
-			}
-			return nextX;
+			return drawColoredText(graphics, x, y, start, end);
 		}
 
 		@Override
@@ -110,16 +94,41 @@ final class ColoredConsoleTextAreaUI extends BasicTextAreaUI
 			int start,
 			int end) throws BadLocationException
 		{
-			if (graphics instanceof Graphics2D)
+			return (int) drawColoredText(graphics, x, y, start, end);
+		}
+
+		private float drawColoredText(
+			Graphics graphics,
+			float x,
+			float y,
+			int start,
+			int end) throws BadLocationException
+		{
+			float nextX = x;
+			int offset = start;
+			Segment text = getLineBuffer();
+			while (offset < end)
 			{
-				return (int) drawUnselectedText(
-					(Graphics2D) graphics,
-					(float) x,
-					(float) y,
-					start,
-					end);
+				ConsoleLogColorRegistry.ColorSegment segment =
+					colorRegistry.segmentAt(offset, end);
+				graphics.setColor(colorFor(
+					segment.getLevel(),
+					defaultColor()));
+				int segmentEnd = Math.max(offset + 1, segment.getEnd());
+				getDocument().getText(offset, segmentEnd - offset, text);
+				// WrappedPlainView.drawUnselectedText resets the foreground color.
+				// Draw directly, retaining this view's tab stops and document offsets.
+				if (graphics instanceof Graphics2D)
+				{
+					nextX = Utilities.drawTabbedText(text, nextX, y, (Graphics2D) graphics, this, offset);
+				}
+				else
+				{
+					nextX = Utilities.drawTabbedText(text, (int) nextX, (int) y, graphics, this, offset);
+				}
+				offset = segmentEnd;
 			}
-			return super.drawUnselectedText(graphics, x, y, start, end);
+			return nextX;
 		}
 
 		private Color defaultColor()

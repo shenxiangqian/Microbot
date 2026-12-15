@@ -22,7 +22,7 @@ import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.PluginInstantiationException;
 import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.plugins.microbot.ScriptPauseController;
-import net.runelite.client.plugins.microbot.externalplugins.LivePluginManager;
+import net.runelite.client.plugins.microbot.externalplugins.DeferredExternalPluginCoordinator;
 import net.runelite.client.plugins.microbot.externalplugins.LivePluginManager.OperationResult;
 import net.runelite.client.plugins.microbot.externalplugins.LivePluginManager.PluginEntry;
 import net.runelite.client.plugins.microbot.externalplugins.MicrobotPluginManager;
@@ -42,7 +42,7 @@ public class ExternalScriptLaunchController
 
 	private final PluginManager pluginManager;
 	private final MicrobotPluginManager microbotPluginManager;
-	private final LivePluginManager livePluginManager;
+	private final DeferredExternalPluginCoordinator livePluginManager;
 	private final ConfigManager configManager;
 	private final Provider<MicrobotPluginListPanel> pluginListPanelProvider;
 	private final ClientToolbar clientToolbar;
@@ -57,6 +57,8 @@ public class ExternalScriptLaunchController
 	private ExternalScriptIdentity currentIdentity;
 	private ExternalScriptIdentity lastIdentity;
 	private boolean initialized;
+	private boolean waitingForStartup;
+	private long initializationGeneration;
 	private boolean transitioning;
 	private boolean reloadingPlugins;
 	private long transitionGeneration;
@@ -65,7 +67,7 @@ public class ExternalScriptLaunchController
 	public ExternalScriptLaunchController(
 		PluginManager pluginManager,
 		MicrobotPluginManager microbotPluginManager,
-		LivePluginManager livePluginManager,
+		DeferredExternalPluginCoordinator livePluginManager,
 		ConfigManager configManager,
 		Provider<MicrobotPluginListPanel> pluginListPanelProvider,
 		ClientToolbar clientToolbar,
@@ -98,11 +100,31 @@ public class ExternalScriptLaunchController
 		scriptControlToolbar.setRestartAction(this::restartCurrentScript);
 		synchronizeWithActivePlugins();
 		synchronizePauseState();
-		String requestedScript = ScriptLaunchControl.consumeRequestedScript();
-		if (requestedScript != null)
-		{
-			startRequestedScript(requestedScript);
-		}
+		waitingForStartup = true;
+		long generation = ++initializationGeneration;
+		scriptControlToolbar.setTransitioning(true);
+		livePluginManager.getStartupCompletion().whenComplete((result, failure) ->
+			SwingUtilities.invokeLater(() ->
+			{
+				if (!initialized || generation != initializationGeneration)
+				{
+					return;
+				}
+				waitingForStartup = false;
+				scriptControlToolbar.setTransitioning(transitioning);
+				synchronizeWithActivePlugins();
+				synchronizePauseState();
+				String requestedScript = ScriptLaunchControl.consumeRequestedScript();
+				if (requestedScript != null)
+				{
+					if (failure != null || result == null || !result.isSuccess())
+					{
+						LOG.error("Requested external script was not started: initial JAR loading failed.");
+						return;
+					}
+					startRequestedScript(requestedScript);
+				}
+			}));
 	}
 
 	void shutDown()
@@ -110,6 +132,8 @@ public class ExternalScriptLaunchController
 		requireEventDispatchThread();
 		MouseSpeedService.reset();
 		initialized = false;
+		waitingForStartup = false;
+		initializationGeneration++;
 		transitionGeneration++;
 		transitioning = false;
 		scriptControlToolbar.setStartAction(null);
@@ -959,7 +983,7 @@ public class ExternalScriptLaunchController
 
 	private boolean beginTransition()
 	{
-		if (transitioning)
+		if (!initialized || waitingForStartup || transitioning)
 		{
 			return false;
 		}

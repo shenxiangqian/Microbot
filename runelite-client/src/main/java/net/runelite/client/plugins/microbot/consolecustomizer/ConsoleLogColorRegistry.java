@@ -19,7 +19,6 @@ import javax.inject.Singleton;
 final class ConsoleLogColorRegistry
 {
 	private static final int MAX_PENDING_EVENTS = 4096;
-	private static final int REORDER_LOOKAHEAD = 16;
 	private static final int MAX_REORDER_MISSES = 16;
 
 	private final List<PendingLog> pendingLogs = new ArrayList<>();
@@ -154,8 +153,12 @@ final class ConsoleLogColorRegistry
 		}
 
 		Match best = firstOffset < 0 ? null : new Match(0, firstOffset);
-		int candidates = Math.min(pendingLogs.size(), REORDER_LOOKAHEAD);
-		for (int i = 1; i < candidates; i++)
+		// The console may discard any number of buffered events before inserting
+		// a batch. A small lookahead then leaves every later event out of reach:
+		// skipped entries age only after a successful match. Recover against the
+		// entire bounded queue, keeping the in-order fast path above. Require a
+		// complete event so a cropped stack trace or plain stdout stays uncolored.
+		for (int i = 1; i < pendingLogs.size(); i++)
 		{
 			int searchEnd = best == null ? insertedText.length() : best.textOffset;
 			int textOffset = indexOfBefore(
@@ -193,17 +196,8 @@ final class ConsoleLogColorRegistry
 		int from,
 		int exclusiveEnd)
 	{
-		int lastStart = Math.min(
-			text.length() - expected.length(),
-			exclusiveEnd - 1);
-		for (int offset = from; offset <= lastStart; offset++)
-		{
-			if (text.regionMatches(offset, expected, 0, expected.length()))
-			{
-				return offset;
-			}
-		}
-		return -1;
+		int offset = text.indexOf(expected, from);
+		return offset >= 0 && offset < exclusiveEnd ? offset : -1;
 	}
 
 	private void shiftForInsertion(int offset, int length)

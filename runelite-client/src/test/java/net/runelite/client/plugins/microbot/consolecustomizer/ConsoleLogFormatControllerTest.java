@@ -1,14 +1,18 @@
 package net.runelite.client.plugins.microbot.consolecustomizer;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.PatternLayout;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.LoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class ConsoleLogFormatControllerTest
 {
@@ -34,6 +38,42 @@ public class ConsoleLogFormatControllerTest
 	{
 		controller.stop();
 		context.stop();
+	}
+
+	@Test
+	public void resetAndFormatUpdatesRetainTheSameLiveKeywordFilter()
+	{
+		ConsoleLogKeywordFilter filter = new ConsoleLogKeywordFilter();
+		filter.update(true, "filtered payload", false);
+		controller = new ConsoleLogFormatController(clientUi, colorRegistry, filter);
+		controller.start(false, false);
+		LoggingEvent hidden = new LoggingEvent(getClass().getName(), context.getLogger("fixture.Script"),
+			Level.WARN, "{} payload", null, new Object[]{"filtered"});
+		clientUi.consoleLogAppender.doAppend(hidden);
+		assertEquals("", clientUi.consoleLogAppender.output.toString());
+		assertEquals(0, colorRegistry.pendingCount());
+
+		clientUi.consoleLogAppender.replaceLayout(ORIGINAL_PATTERN);
+		controller.refresh();
+		clientUi.consoleLogAppender.doAppend(hidden);
+		controller.update(true, true);
+		clientUi.consoleLogAppender.doAppend(hidden);
+		assertEquals("A reset must not silently bypass the filter", "", clientUi.consoleLogAppender.output.toString());
+		assertEquals(0, colorRegistry.pendingCount());
+
+		filter.update(false, "filtered payload", false);
+		clientUi.consoleLogAppender.doAppend(hidden);
+		assertTrue(clientUi.consoleLogAppender.output.toString().contains("WARN"));
+		assertTrue(clientUi.consoleLogAppender.output.toString().contains("filtered payload"));
+		assertEquals(1, colorRegistry.pendingCount());
+
+		clientUi.consoleLogAppender.output.setLength(0);
+		filter.update(true, "filtered payload", false);
+		controller.stop();
+		clientUi.consoleLogAppender.doAppend(hidden);
+		assertFalse("Stopping customization restores the original unfiltered layout",
+			clientUi.consoleLogAppender.output.toString().isEmpty());
+		assertEquals("The plain restored layout must not register extra metadata", 1, colorRegistry.pendingCount());
 	}
 
 	@Test
@@ -70,11 +110,13 @@ public class ConsoleLogFormatControllerTest
 	private static final class FakeAppender extends AppenderBase<ILoggingEvent>
 	{
 		private PatternLayout layout;
+		private final StringBuilder output = new StringBuilder();
 
 		private FakeAppender(LoggerContext context, String pattern)
 		{
 			setContext(context);
 			replaceLayout(pattern);
+			start();
 		}
 
 		private void replaceLayout(String pattern)
@@ -98,6 +140,7 @@ public class ConsoleLogFormatControllerTest
 		@Override
 		protected void append(ILoggingEvent eventObject)
 		{
+			output.append(layout.doLayout(eventObject));
 		}
 	}
 }

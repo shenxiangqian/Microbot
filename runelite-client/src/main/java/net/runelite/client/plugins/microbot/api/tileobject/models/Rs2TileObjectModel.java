@@ -646,23 +646,29 @@ public class Rs2TileObjectModel implements TileObject, IEntity {
                 Rs2Camera.turnTo(tileObject, COVERED_TURN_MAX_ANGLE);
                 clickArea = clearClickArea();
             }
-            if (clickArea == null) {
-                String name = coveredObjectName(objName);
-                boolean warn = shouldWarnCovered(getId(), System.currentTimeMillis());
-                boolean walked = false;
-                if (distance > COVERED_WALK_DISTANCE && !Rs2Walker.isWalkingOnCurrentThread()) {
-                    if (warn) {
-                        Microbot.log(name + " is behind the chatbox or side panel - walking closer so it can be clicked.");
-                    }
-                    CantReachTargetRecovery.walkTo(CantReachTargetRecovery.templateLocation(getRuneLiteWorldLocation()), COVERED_WALK_DISTANCE);
-                    walked = true;
-                    clickArea = clearClickArea();
-                }
-                if (clickArea == null) {
-                    warnCoveredByInterface(name, walked, warn);
-                    return false;
-                }
+
+            if(clickArea == null){
+                log.error("当前Object无法获取点击区域");
+                return false;
             }
+
+//            if (clickArea == null) {
+//                String name = coveredObjectName(objName);
+//                boolean warn = shouldWarnCovered(getId(), System.currentTimeMillis());
+//                boolean walked = false;
+//                if (distance > COVERED_WALK_DISTANCE && !Rs2Walker.isWalkingOnCurrentThread()) {
+//                    if (warn) {
+//                        Microbot.log(name + " is behind the chatbox or side panel - walking closer so it can be clicked.");
+//                    }
+//                    CantReachTargetRecovery.walkTo(CantReachTargetRecovery.templateLocation(getRuneLiteWorldLocation()), COVERED_WALK_DISTANCE);
+//                    walked = true;
+//                    clickArea = clearClickArea();
+//                }
+//                if (clickArea == null) {
+//                    warnCoveredByInterface(name, walked, warn);
+//                    return false;
+//                }
+//            }
 
             Microbot.doInvoke(new NewMenuEntry()
                             .param0(param0)

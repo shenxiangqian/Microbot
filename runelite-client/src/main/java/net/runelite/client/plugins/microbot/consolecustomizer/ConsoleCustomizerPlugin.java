@@ -15,6 +15,7 @@ import net.runelite.client.plugins.PluginDescriptor;
 @PluginDescriptor(
 	name = PluginDescriptor.Default + "Console Customizer",
 	description = "Customizes the embedded log console",
+	version = "1.1.0",
 	enabledByDefault = true
 )
 public class ConsoleCustomizerPlugin extends Plugin
@@ -34,6 +35,9 @@ public class ConsoleCustomizerPlugin extends Plugin
 	@Inject
 	private ConsoleLogColorController logColorController;
 
+	@Inject
+	private ConsoleLogKeywordFilter logKeywordFilter;
+
 	@Provides
 	ConsoleCustomizerConfig provideConfig(ConfigManager configManager)
 	{
@@ -43,6 +47,7 @@ public class ConsoleCustomizerPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
+		updateLogFilter();
 		windowController.start();
 		textWrapController.start();
 		logColorController.start();
@@ -55,6 +60,7 @@ public class ConsoleCustomizerPlugin extends Plugin
 	protected void shutDown()
 	{
 		logFormatController.stop();
+		logKeywordFilter.update(false, "", false);
 		logColorController.stop();
 		textWrapController.stop();
 		windowController.stop();
@@ -65,9 +71,18 @@ public class ConsoleCustomizerPlugin extends Plugin
 	{
 		if (ConsoleCustomizerConfig.GROUP.equals(event.getGroup()))
 		{
+			updateLogFilter();
 			logFormatController.update(
 				config.showLogLevel(),
 				config.showLoggerName());
 		}
+	}
+
+	private void updateLogFilter()
+	{
+		logKeywordFilter.update(
+			config.filterEnabled(),
+			config.filterKeywords(),
+			config.filterCaseSensitive());
 	}
 }

@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import net.runelite.client.launcher.DeferredExternalPluginsLaunchControl;
 import net.runelite.client.launcher.DisableSoundsLaunchArguments;
 import net.runelite.client.launcher.DisableSoundsLaunchControl;
 import net.runelite.client.launcher.DisableTrayIconLaunchControl;
@@ -63,11 +64,25 @@ public final class MicrobotLauncher
 		DisableTrayIconLaunchControl.apply();
 		DisableSoundsLaunchControl.apply(disableSoundsArguments.isDisableSounds());
 		ScriptLaunchControl.apply(scriptArguments);
-		RuneLite.main(rewriteArguments(scriptArguments.getForwardedArguments()));
-		IndexLaunchControl.apply(indexArguments);
-		FpsLaunchControl.apply(fpsArguments);
-		LowDetailLaunchControl.apply(lowDetailArguments);
-		JagexLaunchLogin.selectCharacter(jagexArguments);
+		DeferredExternalPluginsLaunchControl.prepare();
+		try
+		{
+			if (!MicrobotBootstrap.start(rewriteArguments(scriptArguments.getForwardedArguments())))
+			{
+				DeferredExternalPluginsLaunchControl.cancel("Client startup did not complete.");
+				return;
+			}
+			IndexLaunchControl.apply(indexArguments);
+			FpsLaunchControl.apply(fpsArguments);
+			LowDetailLaunchControl.apply(lowDetailArguments);
+			JagexLaunchLogin.selectCharacter(jagexArguments);
+			DeferredExternalPluginsLaunchControl.apply(!scriptArguments.hasScript());
+		}
+		catch (Exception | LinkageError failure)
+		{
+			DeferredExternalPluginsLaunchControl.cancel("Client launch did not finish; external plugin startup was cancelled.");
+			throw failure;
+		}
 	}
 
 	static void configureHwidCharacter(JagexLaunchArguments arguments)

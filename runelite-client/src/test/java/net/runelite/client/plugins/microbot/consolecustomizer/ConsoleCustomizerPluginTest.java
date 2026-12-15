@@ -7,6 +7,7 @@ import javax.swing.JPanel;
 import net.runelite.client.plugins.PluginDescriptor;
 import org.junit.Test;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
@@ -32,6 +33,9 @@ public class ConsoleCustomizerPluginTest
 		};
 		assertFalse(config.showLogLevel());
 		assertFalse(config.showLoggerName());
+		assertFalse(config.filterEnabled());
+		assertEquals("", config.filterKeywords());
+		assertFalse(config.filterCaseSensitive());
 	}
 
 	@Test

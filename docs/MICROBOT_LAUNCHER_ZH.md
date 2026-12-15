@@ -15,7 +15,7 @@ net.runelite.client.MicrobotLauncher
 包装器只处理 Microbot 自己扩展的启动行为，然后继续调用原来的：
 
 ```text
-net.runelite.client.RuneLite.main(...)
+net.runelite.client.MicrobotBootstrap.start(...)
 ```
 
 当前实现遵守以下边界：
@@ -25,7 +25,7 @@ net.runelite.client.RuneLite.main(...)
 - 不修改 `LoginManager.java`，Jagex 参数不会自动提交登录。
 - 不修改 `JagexCredentials.java`，启动参数不会写入凭据文件或环境变量。
 - 原有 RuneLite 参数继续原样转发。
-- 敏感的 Jagex 参数在调用 `RuneLite.main()` 前移除，避免出现在 RuneLite 的启动参数日志中。
+- 敏感的 Jagex 参数在调用 `MicrobotBootstrap.start()` 前移除，避免出现在 RuneLite 的启动参数日志中。
 - 独立代理参数会转换成 RuneLite 已支持的单个 `-proxy=` 参数，由原代理实现继续处理。
 
 ## 二、启动流程
@@ -59,7 +59,7 @@ MicrobotLauncher.rewriteArguments(...)
     ├─ 提取独立的 --proxy-* 参数
     └─ 转换成 RuneLite 已支持的 -proxy=socks5://...
     ↓
-RuneLite.main(过滤和转换后的参数)
+MicrobotBootstrap.start(过滤和转换后的参数)
     ↓
 RuneLite 客户端完成初始化并返回
     ↓
@@ -70,7 +70,7 @@ RuneLite 客户端完成初始化并返回
     └─ JagexLaunchLogin：仅切换 Jagex 角色，不提交登录
 ```
 
-调用顺序不能随意交换。Jagex 参数必须先移除，否则 RuneLite 的参数解析器不认识这些参数，并且 RuneLite 会记录收到的完整参数。Jagex 角色切换必须在 `RuneLite.main()` 返回后进行，因为此时 Guice Injector、客户端线程和 Jagex 认证服务才可用。
+调用顺序不能随意交换。Jagex 参数必须先移除，避免进入通用参数解析。自定义引导器只记录启动参数数量，不记录参数原文或 JVM 参数。Jagex 角色切换必须在 `MicrobotBootstrap.start()` 返回后进行，因为此时 Guice Injector、客户端线程和 Jagex 认证服务才可用。
 
 ## 三、正式入口和构建配置
 
@@ -111,7 +111,7 @@ System.setProperty("microbot.recovery.prompt", "false");
 - 已存在的“下次使用安全模式”请求仍然有效。
 - 启动恢复日志和 shutdown hook 仍然保留。
 
-如果直接运行 `RuneLite.main()`，包装器设置不会执行，恢复弹窗行为仍按 RuneLite 当前逻辑决定。
+如果绕过正式入口，直接运行 `RuneLite.main()` 或 `MicrobotBootstrap.start()`，包装器设置不会执行，恢复弹窗行为仍按对应入口的当前逻辑决定。
 
 ## 五、独立代理参数
 
@@ -202,7 +202,7 @@ System.setProperty("microbot.recovery.prompt", "false");
 
 本功能只选择 Jagex 角色并停留在登录界面，明确不执行以下行为：
 
-当启动参数包含 `--character-id` 时，包装器还会在调用 `RuneLite.main()` 前设置
+当启动参数包含 `--character-id` 时，包装器还会在调用 `MicrobotBootstrap.start()` 前设置
 `microbot.hwid.character-id` JVM 属性。已通过 `-javaagent` 附加的 `hwid-agent`
 会优先使用该值作为 `jx/<character-id>` 身份键，为不同角色隔离设备 ID 和
 `random.dat`；`session-id` 不会传递给 Agent。未附加 Agent 时该属性没有副作用。
@@ -249,7 +249,7 @@ FPS 值是动态的，允许范围与 FPS Control 插件配置一致，为 `1` �
 
 ### 7.2 启动后行为
 
-`FpsLaunchArguments` 会在调用 `RuneLite.main()` 前移除 `--fps`，避免 RuneLite 因未知参数而拒绝启动。RuneLite 初始化完成后，`FpsLaunchControl` 会：
+`FpsLaunchArguments` 会在调用 `MicrobotBootstrap.start()` 前移除 `--fps`，避免 RuneLite 因未知参数而拒绝启动。RuneLite 初始化完成后，`FpsLaunchControl` 会：
 
 1. 从 Injector 获取 `ConfigManager` 和 `PluginManager`。
 2. 从已加载的核心插件中找到 `FpsPlugin`。
@@ -474,7 +474,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/lowmemory/LowMemoryCon
 1. Microbot 专用参数放在 `MicrobotLauncher` 或 `net.runelite.client.launcher` 下的独立参数类中。
 2. 不要为了增加包装参数而直接扩展 `RuneLite.java` 的 OptionParser。
 3. 能转换成 RuneLite 现有参数的功能，继续采用“解析 → 校验 → 转换 → 转发”的方式。
-4. 敏感参数必须在调用 `RuneLite.main()` 前移除，不得出现在日志、异常文本或对象 `toString()` 中。
+4. 敏感参数必须在调用 `MicrobotBootstrap.start()` 前移除，不得出现在日志、异常文本或对象 `toString()` 中。
 5. 参数解析与业务执行分离，保证解析器可以用纯单元测试覆盖。
 6. 需要客户端服务的动作必须等 RuneLite 初始化完成，并通过 Injector 获取现有服务。
 7. 客户端状态修改必须由 `ClientThread` 或已有服务调度，禁止阻塞客户端线程。
@@ -497,14 +497,16 @@ runelite-client/src/main/java/net/runelite/client/plugins/lowmemory/LowMemoryCon
 - 同时匹配 `PluginDescriptor.name` 和 `PluginDescriptor.internalName`。
 - 当 `internalName` 为空时，使用插件类的简单类名作为内部名称，与脚本列表现有显示规则一致。
 - 只匹配从外部 JAR 加载、`isExternal=true` 且未隐藏的脚本。
-- 客户端启动后先执行外部 JAR 重新扫描，再使用新 ClassLoader 中的插件实例进行匹配。
+- 客户端主窗口可见、游戏引擎就绪且启动参数应用完成后，才统一加载外部 JAR，再使用新 ClassLoader 中的插件实例进行匹配。加载期间不会提前消费 `--script` 请求。
 - 匹配成功后直接使用已经保存的脚本配置启动，不打开配置界面，也不等待登录完成。
 - 找不到脚本时只记录警告并保留客户端；多个脚本精确匹配时记录歧义错误并且一个都不启动。
 - 外部 JAR 扫描失败、需要重启才能加载或插件启动失败时只记录错误，不显示弹窗，也不关闭客户端。
 - 如果其他外部脚本已经处于活动状态，为避免同时运行多个脚本和工具栏接管错误，本次自动启动会记录错误并放弃启动。
 - 启动请求只消费一次，不会在工具栏刷新或插件状态同步时重复启动。
 
-实现不修改 `RuneLite.java`。`MicrobotLauncher` 在调用上游入口前移除 `--script`，并通过 `ScriptLaunchControl` 将一次性请求交给 `ExternalScriptLaunchController`。
+实现不修改上游启动、管理器或本地插件面板源码。`MicrobotLauncher` 移除 `--script` 后交给自定义 `MicrobotBootstrap`，通过 Guice 将原管理器类型绑定到继承实现，仍复用原 `RuneLite.start()`；一次性脚本请求通过 `ScriptLaunchControl` 交给 `ExternalScriptLaunchController`。
+
+外部 JAR 的延迟加载、保存启用状态恢复、失败处理和外部脚本初始化约定，见 [外部脚本启动流程](EXTERNAL_PLUGIN_STARTUP_ZH.md)。
 
 ## 十五、隐藏右侧列表中的外部脚本
 
@@ -540,7 +542,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 - 声音事件拦截器仍需在传入参数的当前 JVM 中注册。
 - `--low-detail` 仍只强制 `lowmemory.lowDetail=true`，不修改 `hideLowerPlanes`。
 - Low Detail 插件仍在 EDT 上启动，客户端内存模式仍由原插件通过客户端线程修改。
-- Jagex session 参数没有传给 `RuneLite.main()`。
+- Jagex session 参数没有传给 `MicrobotBootstrap.start()`。
 - Jagex 角色切换仍然只停留在登录界面。
 - 没有把真实凭据加入文档、测试或日志。
 - 没有与现有 `--character` 参数形成未处理的竞态。
@@ -556,7 +558,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 
 实现位置：
 
-- `MicrobotLauncher` 在调用 `RuneLite.main(...)` 前启动进程音频静音。
+- `MicrobotLauncher` 在调用 `MicrobotBootstrap.start(...)` 前启动进程音频静音。
 - `DisableSoundsLaunchControl` 只负责按启动参数启动并持有控制器。
 - `WindowsProcessAudioMuteController` 使用项目已有的 JNA 调用 Windows Core Audio。
 - 控制器先创建并静音当前 JVM 的默认音频会话，再持续扫描并静音当前进程后续创建的音频会话。
@@ -575,7 +577,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 
 实现位置：
 
-- `DisableTrayIconLaunchControl` 在 `RuneLite.main(...)` 前运行。
+- `DisableTrayIconLaunchControl` 在 `MicrobotBootstrap.start(...)` 前运行。
 - 启动控制器将旧配置和 `microbot-profiles` 下现有配置档案中的
   `runelite.trayIcon` 设置为 `false`。
 - 配置文件通过临时文件和原子替换写入，并使用配置档案锁避免与其他客户端同时保存发生冲突。
@@ -635,11 +637,14 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/mousespeed/
 ## 十七、内嵌日志框定制插件
 
 项目新增默认启用的普通 RuneLite 插件 `Console Customizer`，用于定制客户端下方的
-内嵌日志框。插件显示在插件列表中，并提供两个可持久化的独立配置项：
+内嵌日志框。插件显示在插件列表中，并提供以下可持久化的配置项：
 
 ```text
 显示日志等级（默认关闭）
 显示日志类名（默认关闭）
+启用关键词过滤（默认关闭）
+过滤关键词（默认空，每行一个）
+区分大小写（默认关闭）
 ```
 
 默认日志格式为：
@@ -648,8 +653,27 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/mousespeed/
 14:18:37 ToolbarButtons: 已恢复用户输入。
 ```
 
-勾选配置后可以分别增加日志等级和产生日志的类名；异常堆栈始终保留。配置变更只
+勾选配置后可以分别增加日志等级和产生日志的类名；未被关键词过滤的异常堆栈完整保留。配置变更只
 影响后续产生的日志，不重新格式化日志框中已经存在的文本。
+
+关键词过滤的使用方式：
+
+1. 在 `Console Customizer` 配置中填写“过滤关键词”，例如每行分别填写 `Heartbeat`
+   和 `周期检查`，输入后点击其他控件，让现有配置面板保存内容。
+2. 开启“启用关键词过滤”。日志正文或异常堆栈包含任意一个关键词，就隐藏该条完整
+   Logback 事件（包括所有堆栈行）。正文使用参数替换后的内容，因此 `log.info("状态：{}", value)`
+   中实际输出的 `value` 也参与匹配；时间、等级和日志类名前缀不参与匹配。
+3. 默认忽略大小写；开启“区分大小写”后精确区分。关键词使用普通包含判断，`.*`、
+   `[test]` 等按字面文本处理，不是正则表达式；空行和首尾空格忽略。
+
+该过滤只作用于客户端下方日志框中新产生的 Logback 日志，日志文件和终端输出继续保留；
+`System.out.println(...)` 暂不处理。修改关键词、切换大小写或关闭过滤后，对之后产生的
+日志生效；既有历史文本不重新过滤，已经被过滤的事件也不会补回日志框。
+
+实现位于插件内部的 `ConsoleLogKeywordFilter`。过滤规则通过不可变快照共享给日志线程，
+配置变化无需重启插件。`LevelAwarePatternLayout` 在格式化和登记颜色之前判断是否隐藏，
+命中时返回空字符串，不产生空白占位，也不残留待匹配的颜色记录。该逻辑没有修改全局
+Logger、文件 Appender 或标准输出流；关闭插件会恢复日志框原来的布局。
 
 日志框会根据 Logback 事件的真实等级给整行着色，颜色不依赖日志文本中是否显示
 等级字段：
@@ -689,6 +713,20 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/consolecustom
 `ConsoleLogFormatController` 中；若上游字段结构变化，插件会安全保留原格式并只记录
 一次警告。日志颜色由插件自己的 `ColoredConsoleTextAreaUI` 绘制；插件关闭时会移除
 文档监听器，并恢复启动前的日志格式和 Swing 文本 UI。
+
+2026-12-14 着色修复：
+
+- `ColoredConsoleTextAreaUI` 直接使用 `Utilities.drawTabbedText` 按等级分段绘制，避免
+  `WrappedPlainView.drawUnselectedText` 将事件颜色覆盖为默认文字颜色；继续保留自动换行、
+  Tab 对齐和选中文字的原有颜色。
+- 日志面板裁掉缓冲中的大量旧事件后，从整个有界待匹配队列（最多 4096 条）恢复匹配，
+  不再因原先 16 条前瞻限制而持续丢失新日志颜色。被裁剪到只剩半条的事件，以及已淘汰
+  等级记录的旧文本，保持默认颜色；后续完整事件正常着色，不猜测普通输出的等级。
+- 已显示的历史日志不会补色。验证时应观察插件启用后产生的新日志；“显示日志等级”
+  开关只影响前缀文本。
+- 回归测试直接将 Swing 日志文本绘制到 `BufferedImage` 检查颜色，并覆盖换行、多行异常、
+  文本选择、缓冲裁剪、乱序及队列溢出。运行：
+  `.\gradlew.bat :client:runUnitTests --tests '*consolecustomizer*'`。
 
 ## 十八、登录界面脚本画布补丁插件
 
@@ -756,7 +794,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/preloginoverl
 
 - 参数可选，但提供时必须是任意非空字符串；该值会原样用作最终标题。
 - `IndexLaunchArguments` 在 `MicrobotLauncher` 中解析并移除该参数，RuneLite 上游入口不会看到未知参数。
-- `RuneLite.main(...)` 返回后，`IndexLaunchControl` 在 client thread 等待游戏状态离开 `UNKNOWN` 或 `STARTING`。
+- `MicrobotBootstrap.start(...)` 返回后，`IndexLaunchControl` 在 client thread 等待游戏状态离开 `UNKNOWN` 或 `STARTING`。
 - 最长等待 60 秒；超时后停止等待并保留默认标题，与旧实现语义一致。
 - 引擎就绪后在 Swing EDT 设置标题，并监听 `title` 属性。登录、配置刷新、Break Handler 或插件尝试修改标题时，会恢复为 `--index` 的原始值。
 - 标题采用严格模式，不允许追加角色名、Break 状态或其他后缀。

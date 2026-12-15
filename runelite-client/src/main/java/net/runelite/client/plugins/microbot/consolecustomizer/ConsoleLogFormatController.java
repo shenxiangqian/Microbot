@@ -24,6 +24,7 @@ final class ConsoleLogFormatController
 
 	private final Object clientUi;
 	private final ConsoleLogColorRegistry colorRegistry;
+	private final ConsoleLogKeywordFilter keywordFilter;
 	private Timer refreshTimer;
 	private Object currentAppender;
 	private String originalPattern;
@@ -34,9 +35,10 @@ final class ConsoleLogFormatController
 	@Inject
 	ConsoleLogFormatController(
 		ClientUI clientUi,
-		ConsoleLogColorRegistry colorRegistry)
+		ConsoleLogColorRegistry colorRegistry,
+		ConsoleLogKeywordFilter keywordFilter)
 	{
-		this((Object) clientUi, colorRegistry);
+		this((Object) clientUi, colorRegistry, keywordFilter);
 	}
 
 	ConsoleLogFormatController(Object clientUi)
@@ -48,8 +50,17 @@ final class ConsoleLogFormatController
 		Object clientUi,
 		ConsoleLogColorRegistry colorRegistry)
 	{
+		this(clientUi, colorRegistry, new ConsoleLogKeywordFilter());
+	}
+
+	ConsoleLogFormatController(
+		Object clientUi,
+		ConsoleLogColorRegistry colorRegistry,
+		ConsoleLogKeywordFilter keywordFilter)
+	{
 		this.clientUi = Objects.requireNonNull(clientUi);
 		this.colorRegistry = Objects.requireNonNull(colorRegistry);
+		this.keywordFilter = Objects.requireNonNull(keywordFilter);
 	}
 
 	void start(boolean showLogLevel, boolean showLoggerName)
@@ -114,7 +125,7 @@ final class ConsoleLogFormatController
 			}
 			if (!desiredPattern.equals(currentLayout.getPattern())
 				|| !(currentLayout instanceof LevelAwarePatternLayout)
-				|| !((LevelAwarePatternLayout) currentLayout).uses(colorRegistry))
+				|| !((LevelAwarePatternLayout) currentLayout).uses(colorRegistry, keywordFilter))
 			{
 				writeLayout(
 					appender,
@@ -153,7 +164,7 @@ final class ConsoleLogFormatController
 		AppenderBase<?> appender,
 		String pattern)
 	{
-		PatternLayout layout = new LevelAwarePatternLayout(colorRegistry);
+		PatternLayout layout = new LevelAwarePatternLayout(colorRegistry, keywordFilter);
 		configureLayout(layout, appender, pattern);
 		return layout;
 	}
