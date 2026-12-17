@@ -27,6 +27,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import lombok.extern.slf4j.Slf4j;
 
@@ -59,6 +60,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 	private final AtomicBoolean running = new AtomicBoolean();
 	private final CountDownLatch initialized = new CountDownLatch(1);
 	private final CountDownLatch stopped = new CountDownLatch(1);
+	private final NativeAudioFailure nativeFailure = new NativeAudioFailure();
 	private volatile Throwable initializationFailure;
 	private Thread worker;
 
@@ -103,6 +105,10 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		if (initializationFailure != null)
 		{
 			close();
+			if (initializationFailure instanceof NativeAudioInitializationException)
+			{
+				throw (NativeAudioInitializationException) initializationFailure;
+			}
 			throw new IllegalStateException("Unable to enable process audio mute", initializationFailure);
 		}
 
@@ -118,7 +124,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		SimpleAudioVolume defaultVolume = null;
 		SessionNotification notification = null;
 		boolean notificationRegistered = false;
-		SessionCache sessions = new SessionCache();
+		SessionCache sessions = new SessionCache(nativeFailure);
 
 		try
 		{
@@ -126,10 +132,12 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			requireSuccess(initializeResult, "Unable to initialize Windows Core Audio");
 			comInitialized = true;
 
-			sessionManager = createSessionManager();
-			defaultVolume = createAndMuteDefaultSession(sessionManager);
+			sessionManager = createSessionManager(nativeFailure);
+			nativeFailure.throwIfFailed();
+			defaultVolume = createAndMuteDefaultSession(sessionManager, nativeFailure);
+			nativeFailure.throwIfFailed();
 			int processId = Kernel32.INSTANCE.GetCurrentProcessId();
-			notification = new SessionNotification(processId);
+			notification = new SessionNotification(processId, nativeFailure);
 			notificationRegistered = !failed(sessionManager.registerSessionNotification(notification.getPointer()));
 			if (!notificationRegistered)
 			{
@@ -137,8 +145,9 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				log.debug("Windows audio session notifications unavailable; using process session polling");
 			}
 			// GetCount also starts delivery of session notifications. Scan after registering to close the discovery race.
-			boolean enumerated = cacheProcessSessions(sessionManager, processId, sessions);
+			boolean enumerated = cacheProcessSessions(sessionManager, processId, sessions, nativeFailure);
 			boolean notificationsReady = notificationRegistered && enumerated;
+			nativeFailure.throwIfFailed();
 
 			startupCompleted = true;
 			initialized.countDown();
@@ -146,11 +155,12 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			long nextRescan = System.nanoTime() + SESSION_RESCAN_INTERVAL_NANOS;
 			while (running.get())
 			{
+				nativeFailure.throwIfFailed();
 				notification.drainInto(sessions);
 				long now = System.nanoTime();
 				if (!notificationsReady || notification.takeRescanRequest() || now - nextRescan >= 0)
 				{
-					enumerated = cacheProcessSessions(sessionManager, processId, sessions);
+					enumerated = cacheProcessSessions(sessionManager, processId, sessions, nativeFailure);
 					notificationsReady = notificationRegistered && enumerated;
 					nextRescan = now + SESSION_RESCAN_INTERVAL_NANOS;
 				}
@@ -159,7 +169,29 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				sleepUntilNextPoll();
 			}
 		}
-		catch (RuntimeException | LinkageError ex)
+		catch (Error failure)
+		{
+			if (failure instanceof LinkageError)
+			{
+				if (!startupCompleted)
+				{
+					initializationFailure = failure;
+				}
+				else if (running.get())
+				{
+					log.warn("Windows process audio mute stopped unexpectedly", failure);
+				}
+			}
+			else if (!nativeFailure.recordIfNativeFailure(failure))
+			{
+				if (!startupCompleted)
+				{
+					initializationFailure = failure;
+				}
+				throw failure;
+			}
+		}
+		catch (RuntimeException ex)
 		{
 			if (!startupCompleted)
 			{
@@ -172,53 +204,53 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 		finally
 		{
-			initialized.countDown();
+			running.set(false);
 			try
 			{
-				if (notification != null)
-				{
-					notification.stop();
-					if (notificationRegistered)
-					{
-						if (failed(sessionManager.unregisterSessionNotification(notification.getPointer())))
-						{
-							log.debug("Windows audio notification cleanup deferred to the audio endpoint");
-						}
-					}
-				}
+				cleanupAudioResources(sessionManager, defaultVolume, notification, notificationRegistered,
+					sessions, comInitialized);
 			}
 			finally
 			{
-				if (notification != null)
+				if (!startupCompleted && nativeFailure.hasFailed())
 				{
-					notification.releasePending();
-					notification.releaseReference();
+					initializationFailure = new NativeAudioInitializationException();
 				}
-				sessions.close();
-				try
-				{
-					release(defaultVolume);
-				}
-				finally
-				{
-					try
-					{
-						release(sessionManager);
-					}
-					finally
-					{
-						if (comInitialized)
-						{
-							Ole32.INSTANCE.CoUninitialize();
-						}
-						stopped.countDown();
-					}
-				}
+				initialized.countDown();
+				stopped.countDown();
 			}
 		}
 	}
 
-	private static AudioSessionManager2 createSessionManager()
+	private void cleanupAudioResources(AudioSessionManager2 sessionManager, SimpleAudioVolume defaultVolume,
+		SessionNotification notification, boolean notificationRegistered, SessionCache sessions, boolean comInitialized)
+	{
+		if (notification != null)
+		{
+			notification.stop();
+			if (notificationRegistered)
+			{
+				nativeFailure.cleanup(() ->
+				{
+					if (failed(sessionManager.unregisterSessionNotification(notification.getPointer())))
+					{
+						log.debug("Windows audio notification cleanup deferred to the audio endpoint");
+					}
+				});
+			}
+			nativeFailure.cleanup(notification::releasePending);
+			notification.releaseReference();
+		}
+		nativeFailure.cleanup(sessions::close);
+		nativeFailure.cleanup(() -> release(defaultVolume));
+		nativeFailure.cleanup(() -> release(sessionManager));
+		if (comInitialized)
+		{
+			nativeFailure.cleanup(() -> Ole32.INSTANCE.CoUninitialize());
+		}
+	}
+
+	private static AudioSessionManager2 createSessionManager(NativeAudioFailure nativeFailure)
 	{
 		PointerByReference enumeratorReference = new PointerByReference();
 		HRESULT createResult = Ole32.INSTANCE.CoCreateInstance(
@@ -248,16 +280,17 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			}
 			finally
 			{
-				release(device);
+				nativeFailure.cleanup(() -> release(device));
 			}
 		}
 		finally
 		{
-			release(enumerator);
+			nativeFailure.cleanup(() -> release(enumerator));
 		}
 	}
 
-	private static SimpleAudioVolume createAndMuteDefaultSession(AudioSessionManager2 sessionManager)
+	private static SimpleAudioVolume createAndMuteDefaultSession(AudioSessionManager2 sessionManager,
+		NativeAudioFailure nativeFailure)
 	{
 		PointerByReference volumeReference = new PointerByReference();
 		requireSuccess(
@@ -265,19 +298,24 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			"Unable to create the process audio session");
 
 		SimpleAudioVolume volume = new SimpleAudioVolume(volumeReference.getValue());
+		boolean retained = false;
 		try
 		{
 			requireSuccess(volume.setMute(true), "Unable to mute the process audio session");
+			retained = true;
 			return volume;
 		}
-		catch (RuntimeException ex)
+		finally
 		{
-			release(volume);
-			throw ex;
+			if (!retained)
+			{
+				nativeFailure.cleanup(() -> release(volume));
+			}
 		}
 	}
 
-	private static boolean cacheProcessSessions(AudioSessionManager2 sessionManager, int processId, SessionCache cache)
+	private static boolean cacheProcessSessions(AudioSessionManager2 sessionManager, int processId,
+		SessionCache cache, NativeAudioFailure nativeFailure)
 	{
 		PointerByReference sessionsReference = new PointerByReference();
 		if (failed(sessionManager.getSessionEnumerator(sessionsReference)))
@@ -296,17 +334,18 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 
 			for (int index = 0; index < countReference.getValue(); index++)
 			{
+				nativeFailure.throwIfFailed();
 				PointerByReference controlReference = new PointerByReference();
 				if (!failed(sessions.getSession(index, controlReference)))
 				{
 					Unknown control = new Unknown(controlReference.getValue());
 					try
 					{
-						cache.accept(readProcessSession(control, processId));
+						cache.accept(readProcessSession(control, processId, nativeFailure));
 					}
 					finally
 					{
-						release(control);
+						nativeFailure.cleanup(() -> release(control));
 					}
 				}
 			}
@@ -314,13 +353,14 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 		finally
 		{
-			release(sessions);
+			nativeFailure.cleanup(() -> release(sessions));
 		}
 	}
 
 	/** The caller retains ownership of control; QueryInterface references are transferred to the returned session. */
-	private static ProcessSession readProcessSession(Unknown control, int processId)
+	private static ProcessSession readProcessSession(Unknown control, int processId, NativeAudioFailure nativeFailure)
 	{
+		nativeFailure.throwIfFailed();
 		PointerByReference control2Reference = new PointerByReference();
 		if (failed(control.QueryInterface(new REFIID(IID_IAUDIO_SESSION_CONTROL_2), control2Reference)))
 		{
@@ -352,16 +392,17 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			{
 				if (idReference.getValue() != null)
 				{
-					Ole32.INSTANCE.CoTaskMemFree(idReference.getValue());
+					nativeFailure.cleanup(() -> Ole32.INSTANCE.CoTaskMemFree(idReference.getValue()));
 				}
 			}
+			nativeFailure.throwIfFailed();
 			PointerByReference volumeReference = new PointerByReference();
 			if (failed(control.QueryInterface(new REFIID(IID_ISIMPLE_AUDIO_VOLUME), volumeReference)))
 			{
 				return null;
 			}
 			volume = new SimpleAudioVolume(volumeReference.getValue());
-			ProcessSession result = new NativeProcessSession(id, control2, volume);
+			ProcessSession result = new NativeProcessSession(id, control2, volume, nativeFailure);
 			retained = true;
 			return result;
 		}
@@ -369,15 +410,70 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		{
 			if (!retained)
 			{
-				try
+				SimpleAudioVolume acquiredVolume = volume;
+				nativeFailure.cleanup(() -> release(acquiredVolume));
+				nativeFailure.cleanup(() -> release(control2));
+			}
+		}
+	}
+
+	/** Shared by the COM callback and worker so a native access failure ends all further audio work. */
+	private static final class NativeAudioFailure
+	{
+		private final AtomicReference<Error> failure = new AtomicReference<>();
+
+		boolean recordIfNativeFailure(Throwable cause)
+		{
+			if (cause.getClass() != Error.class || !"Invalid memory access".equals(cause.getMessage()))
+			{
+				return false;
+			}
+			if (failure.compareAndSet(null, (Error) cause))
+			{
+				log.warn("Windows process audio mute stopped after a native audio access failure; mute is no longer enforced.");
+			}
+			return true;
+		}
+
+		boolean hasFailed()
+		{
+			return failure.get() != null;
+		}
+
+		void throwIfFailed()
+		{
+			Error cause = failure.get();
+			if (cause != null)
+			{
+				throw cause;
+			}
+		}
+
+		void cleanup(Runnable action)
+		{
+			try
+			{
+				action.run();
+			}
+			catch (RuntimeException ex)
+			{
+				log.debug("Could not release a Windows audio resource ({})", ex.getClass().getSimpleName());
+			}
+			catch (Error cause)
+			{
+				if (!recordIfNativeFailure(cause))
 				{
-					release(volume);
-				}
-				finally
-				{
-					release(control2);
+					throw cause;
 				}
 			}
+		}
+	}
+
+	private static final class NativeAudioInitializationException extends RuntimeException
+	{
+		private NativeAudioInitializationException()
+		{
+			super("Unable to enable process audio mute after a native audio access failure", null, false, false);
 		}
 	}
 
@@ -385,7 +481,18 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 	static final class SessionCache implements AutoCloseable
 	{
 		private final Map<String, ProcessSession> sessions = new HashMap<>();
+		private final NativeAudioFailure nativeFailure;
 		private boolean closed;
+
+		SessionCache()
+		{
+			this(new NativeAudioFailure());
+		}
+
+		private SessionCache(NativeAudioFailure nativeFailure)
+		{
+			this.nativeFailure = nativeFailure;
+		}
 
 		synchronized void accept(ProcessSession session)
 		{
@@ -396,6 +503,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			boolean retained = false;
 			try
 			{
+				nativeFailure.throwIfFailed();
 				if (!closed && !sessions.containsKey(session.id()) && !session.isExpired())
 				{
 					ensureMuted(session);
@@ -411,7 +519,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			{
 				if (!retained)
 				{
-					closeSession(session);
+					nativeFailure.cleanup(session::close);
 				}
 			}
 		}
@@ -421,6 +529,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			Iterator<ProcessSession> iterator = sessions.values().iterator();
 			while (iterator.hasNext())
 			{
+				nativeFailure.throwIfFailed();
 				ProcessSession session = iterator.next();
 				try
 				{
@@ -435,7 +544,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 					// Disconnected sessions may fail instead of reporting AudioSessionStateExpired.
 				}
 				iterator.remove();
-				closeSession(session);
+				nativeFailure.cleanup(session::close);
 			}
 		}
 
@@ -445,7 +554,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			closed = true;
 			for (ProcessSession session : sessions.values())
 			{
-				closeSession(session);
+				nativeFailure.cleanup(session::close);
 			}
 			sessions.clear();
 		}
@@ -458,17 +567,6 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			}
 		}
 
-		private static void closeSession(ProcessSession session)
-		{
-			try
-			{
-				session.close();
-			}
-			catch (RuntimeException ex)
-			{
-				log.debug("Could not release an expired process audio session ({})", ex.getClass().getSimpleName());
-			}
-		}
 	}
 
 	interface ProcessSession extends AutoCloseable
@@ -486,12 +584,15 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		private final String id;
 		private final AudioSessionControl2 control;
 		private final SimpleAudioVolume volume;
+		private final NativeAudioFailure nativeFailure;
 
-		private NativeProcessSession(String id, AudioSessionControl2 control, SimpleAudioVolume volume)
+		private NativeProcessSession(String id, AudioSessionControl2 control, SimpleAudioVolume volume,
+			NativeAudioFailure nativeFailure)
 		{
 			this.id = id;
 			this.control = control;
 			this.volume = volume;
+			this.nativeFailure = nativeFailure;
 		}
 
 		@Override
@@ -503,6 +604,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		@Override
 		public boolean isExpired()
 		{
+			nativeFailure.throwIfFailed();
 			IntByReference state = new IntByReference();
 			requireSuccess(control.getState(state), "Unable to read the process audio session state");
 			return state.getValue() == 2;
@@ -511,6 +613,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		@Override
 		public boolean isMuted()
 		{
+			nativeFailure.throwIfFailed();
 			IntByReference muted = new IntByReference();
 			requireSuccess(volume.getMute(muted), "Unable to read process audio mute");
 			return muted.getValue() != 0;
@@ -519,20 +622,15 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		@Override
 		public void mute()
 		{
+			nativeFailure.throwIfFailed();
 			requireSuccess(volume.setMute(true), "Unable to mute the process audio session");
 		}
 
 		@Override
 		public void close()
 		{
-			try
-			{
-				release(volume);
-			}
-			finally
-			{
-				release(control);
-			}
+			nativeFailure.cleanup(() -> release(volume));
+			nativeFailure.cleanup(() -> release(control));
 		}
 	}
 
@@ -545,6 +643,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		private final AtomicBoolean rescanRequested = new AtomicBoolean();
 		private final ConcurrentLinkedQueue<ProcessSession> pending;
 		private final Function<Pointer, ProcessSession> reader;
+		private final NativeAudioFailure nativeFailure;
 		private final AtomicBoolean accepting = new AtomicBoolean(true);
 		private volatile Memory instance;
 		private Memory vtable;
@@ -569,6 +668,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			}
 			catch (Throwable failure)
 			{
+				recordCallbackFailure(failure);
 				return new HRESULT(0x80004005); // E_FAIL; never propagate a Java failure into native code.
 			}
 		};
@@ -583,13 +683,20 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			}
 			catch (Throwable failure)
 			{
+				recordCallbackFailure(failure);
 				return new HRESULT(0x80004005);
 			}
 		};
 
 		SessionNotification(int processId)
 		{
-			this(control -> readProcessSession(new Unknown(control), processId));
+			this(processId, new NativeAudioFailure());
+		}
+
+		private SessionNotification(int processId, NativeAudioFailure nativeFailure)
+		{
+			this(control -> readProcessSession(new Unknown(control), processId, nativeFailure),
+				new ConcurrentLinkedQueue<>(), nativeFailure);
 		}
 
 		SessionNotification(Function<Pointer, ProcessSession> reader)
@@ -599,8 +706,20 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 
 		SessionNotification(Function<Pointer, ProcessSession> reader, ConcurrentLinkedQueue<ProcessSession> pending)
 		{
+			this(reader, pending, new NativeAudioFailure());
+		}
+
+		private SessionNotification(Function<Pointer, ProcessSession> reader,
+			ConcurrentLinkedQueue<ProcessSession> pending, NativeAudioFailure nativeFailure)
+		{
 			this.reader = reader;
 			this.pending = pending;
+			this.nativeFailure = nativeFailure;
+		}
+
+		private void recordCallbackFailure(Throwable failure)
+		{
+			nativeFailure.recordIfNativeFailure(failure);
 		}
 
 		synchronized Pointer getPointer()
@@ -621,7 +740,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 
 		void onSessionCreated(Pointer control)
 		{
-			if (!accepting.get() || control == null)
+			if (!accepting.get() || nativeFailure.hasFailed() || control == null)
 			{
 				return;
 			}
@@ -636,7 +755,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			boolean transferred = false;
 			try
 			{
-				if (!accepting.get())
+				if (!accepting.get() || nativeFailure.hasFailed())
 				{
 					return;
 				}
@@ -644,13 +763,13 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				{
 					session.mute();
 				}
-				if (accepting.get())
+				if (accepting.get() && !nativeFailure.hasFailed())
 				{
 					// Never wait for the worker's cache lock: it can be inside a COM call that triggers this callback.
 					pending.add(session);
 					transferred = true;
 					// Stop may have drained the queue just before this insertion. Reclaim only if we still own the item.
-					if (!accepting.get() && pending.remove(session))
+					if ((!accepting.get() || nativeFailure.hasFailed()) && pending.remove(session))
 					{
 						transferred = false;
 					}
@@ -660,7 +779,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			{
 				if (!transferred)
 				{
-					SessionCache.closeSession(session);
+					nativeFailure.cleanup(session::close);
 				}
 			}
 		}
@@ -679,7 +798,8 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 			ProcessSession session;
 			while ((session = pending.poll()) != null)
 			{
-				SessionCache.closeSession(session);
+				ProcessSession pendingSession = session;
+				nativeFailure.cleanup(pendingSession::close);
 			}
 		}
 

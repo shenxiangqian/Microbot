@@ -3,8 +3,14 @@ package net.runelite.client.plugins.microbot.preloginoverlay;
 import java.awt.Canvas;
 import java.awt.Color;
 import java.awt.Dimension;
+import java.awt.Frame;
 import java.awt.Graphics2D;
 import java.awt.Point;
+import java.awt.Rectangle;
+import java.awt.event.ComponentEvent;
+import java.awt.event.ComponentListener;
+import java.awt.event.WindowEvent;
+import java.awt.event.WindowStateListener;
 import java.awt.image.BufferedImage;
 import java.lang.reflect.Field;
 import java.util.ArrayDeque;
@@ -13,6 +19,7 @@ import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.SwingUtilities;
+import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.RuneLiteConfig;
@@ -25,12 +32,15 @@ import net.runelite.client.ui.DrawManager;
 import net.runelite.client.ui.overlay.Overlay;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.ui.overlay.OverlayPosition;
+import net.runelite.client.ui.overlay.PreLoginOverlayRenderSupport;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
@@ -51,6 +61,8 @@ import static org.mockito.Mockito.when;
 public class PreLoginOverlayControllerTest
 {
 	private ClientThread clientThread;
+	private Client client;
+	private PreLoginOverlayRenderer renderer;
 	private ScriptOverlayLocator locator;
 	private DrawManager drawManager;
 	private Canvas canvas;
@@ -63,11 +75,13 @@ public class PreLoginOverlayControllerTest
 	private int canvasWidth;
 	private int canvasHeight;
 	private boolean windowVisible;
+	private GameState clientState = GameState.LOGIN_SCREEN;
 
 	@Before
 	public void setUp() throws Exception
 	{
 		clientThread = mock(ClientThread.class);
+		client = mock(Client.class);
 		locator = mock(ScriptOverlayLocator.class);
 		drawManager = spy(new DrawManager());
 		owner = mock(ContainableFrame.class);
@@ -79,13 +93,22 @@ public class PreLoginOverlayControllerTest
 		when(canvas.getWidth()).thenAnswer(invocation -> canvasWidth);
 		when(canvas.getHeight()).thenAnswer(invocation -> canvasHeight);
 		when(canvas.getLocationOnScreen()).thenReturn(new Point(10, 20));
+		when(owner.isShowing()).thenReturn(true);
+		when(client.getCanvas()).thenAnswer(invocation -> canvas);
+		when(client.getGameState()).thenAnswer(invocation -> clientState);
+		when(client.getRealDimensions()).thenAnswer(invocation -> new Dimension(canvas.getWidth(), canvas.getHeight()));
+		when(client.getCanvasWidth()).thenAnswer(invocation -> canvas.getWidth());
+		when(client.getCanvasHeight()).thenAnswer(invocation -> canvas.getHeight());
+		when(client.isResized()).thenReturn(true);
+		renderer = new PreLoginOverlayRenderer(client, new RuneLiteConfig() { },
+			new PreLoginOverlayRenderSupport(mock(OverlayManager.class)));
 		when(window.getOwner()).thenReturn(owner);
 		when(window.isVisible()).thenAnswer(invocation -> windowVisible);
 		doAnswer(invocation ->
 		{
 			windowVisible = true;
 			return null;
-		}).when(window).showAt(any());
+		}).when(window).showFrame();
 		doAnswer(invocation ->
 		{
 			windowVisible = invocation.getArgument(0);
@@ -107,8 +130,8 @@ public class PreLoginOverlayControllerTest
 			assertTrue("Frames must be published on the EDT", SwingUtilities.isEventDispatchThread());
 			publishedFrames.add(invocation.getArgument(0));
 			return null;
-		}).when(window).setFrame(any(BufferedImage.class));
-		controller = new PreLoginOverlayController(clientThread, new RuneLiteConfig() { }, locator, drawManager,
+		}).when(window).setFrame(any(BufferedImage.class), any(), any());
+		controller = new PreLoginOverlayController(clientThread, renderer, locator, drawManager,
 			() -> owner, frame ->
 			{
 				assertSame(owner, frame);
@@ -146,7 +169,7 @@ public class PreLoginOverlayControllerTest
 		when(overlays.getOverlays()).thenReturn(List.of(pathOverlay));
 		locator = new ScriptOverlayLocator(plugins, overlays);
 		locator.setPreferredScript(serviceScript);
-		controller = new PreLoginOverlayController(clientThread, new RuneLiteConfig() { }, locator, drawManager,
+		controller = new PreLoginOverlayController(clientThread, renderer, locator, drawManager,
 			() -> owner, frame ->
 			{
 				windowsCreated++;
@@ -157,14 +180,15 @@ public class PreLoginOverlayControllerTest
 		for (int i = 0; i < 10; i++)
 		{
 			gameFrame();
+			runClientTask();
 		}
 
 		assertEquals(0, windowsCreated);
 		assertTrue(clientTasks.isEmpty());
 		assertTrue(publishedFrames.isEmpty());
-		verify(clientThread, never()).invokeLater(any(Runnable.class));
+		verify(clientThread, times(10)).invokeLater(any(Runnable.class));
 		verify(pathOverlay, never()).render(any(Graphics2D.class));
-		verify(window, never()).setFrame(any(BufferedImage.class));
+		verify(window, never()).setFrame(any(BufferedImage.class), any(), any());
 	}
 
 	@Test
@@ -174,13 +198,14 @@ public class PreLoginOverlayControllerTest
 		for (int i = 0; i < 5; i++)
 		{
 			gameFrame();
+			runClientTask();
 		}
 
 		assertEquals(0, windowsCreated);
 		assertTrue(clientTasks.isEmpty());
-		verify(clientThread, never()).invokeLater(any(Runnable.class));
-		verify(window, never()).setFrame(any(BufferedImage.class));
-		verify(window, never()).showAt(any());
+		verify(clientThread, times(5)).invokeLater(any(Runnable.class));
+		verify(window, never()).setFrame(any(BufferedImage.class), any(), any());
+		verify(window, never()).showFrame();
 	}
 
 	@Test
@@ -229,6 +254,10 @@ public class PreLoginOverlayControllerTest
 		assertEquals(1, clientTasks.size());
 		gameFrame();
 		assertEquals("Queued rendering must not accumulate", 1, clientTasks.size());
+		runNextClientTask();
+		assertEquals("Capture and EDT preparation schedule just one render", 1, clientTasks.size());
+		gameFrame();
+		assertEquals(1, clientTasks.size());
 
 		// Hold the EDT for this deterministic interleaving: render finishes, another
 		// game frame arrives, and only then can the queued publication run.
@@ -276,11 +305,80 @@ public class PreLoginOverlayControllerTest
 	}
 
 	@Test
+	public void failedFrameClearsOldCanvasAndCanRecoverOnNextFrame() throws Exception
+	{
+		PaintingOverlay overlay = new PaintingOverlay();
+		useOverlay(overlay);
+		startController();
+		gameFrame();
+		runClientTask();
+		assertTrue(windowVisible);
+		clearInvocations(window);
+
+		overlay.fail = true;
+		gameFrame();
+		runClientTask();
+		assertFalse("A failed frame must not leave a frozen canvas visible", windowVisible);
+		verify(window).clearFrame();
+		assertEquals(1, publishedFrames.size());
+
+		overlay.fail = false;
+		gameFrame();
+		runClientTask();
+		assertTrue(windowVisible);
+		assertEquals(2, publishedFrames.size());
+		assertEquals(0, publishedFrames.get(1).getRGB(5, 5));
+		assertEquals(Color.BLUE.getRGB(), publishedFrames.get(1).getRGB(20, 20));
+	}
+
+	@Test
+	public void movingCanvasRepositionsVisibleFrameWithoutAnotherGameFrame() throws Exception
+	{
+		useOverlay(new PaintingOverlay());
+		startController();
+		gameFrame();
+		runClientTask();
+		ArgumentCaptor<ComponentListener> listener = ArgumentCaptor.forClass(ComponentListener.class);
+		verify(canvas).addComponentListener(listener.capture());
+		clearInvocations(window);
+
+		when(canvas.getLocationOnScreen()).thenReturn(new Point(90, 100));
+		onEdt(() -> listener.getValue().componentMoved(new ComponentEvent(canvas, ComponentEvent.COMPONENT_MOVED)));
+		verify(window).positionAt(new Rectangle(90, 100, canvasWidth, canvasHeight));
+		assertTrue(clientTasks.isEmpty());
+		assertEquals(1, publishedFrames.size());
+	}
+
+	@Test
+	public void minimizingHidesCanvasAndRestoringShowsItWithoutAnotherGameFrame() throws Exception
+	{
+		useOverlay(new PaintingOverlay());
+		startController();
+		gameFrame();
+		runClientTask();
+		ArgumentCaptor<WindowStateListener> listener = ArgumentCaptor.forClass(WindowStateListener.class);
+		verify(owner).addWindowStateListener(listener.capture());
+
+		when(owner.getExtendedState()).thenReturn(Frame.ICONIFIED);
+		onEdt(() -> listener.getValue().windowStateChanged(
+			new WindowEvent(owner, WindowEvent.WINDOW_STATE_CHANGED, Frame.NORMAL, Frame.ICONIFIED)));
+		assertFalse(windowVisible);
+
+		when(owner.getExtendedState()).thenReturn(Frame.NORMAL);
+		onEdt(() -> listener.getValue().windowStateChanged(
+			new WindowEvent(owner, WindowEvent.WINDOW_STATE_CHANGED, Frame.ICONIFIED, Frame.NORMAL)));
+		assertTrue(windowVisible);
+		assertTrue(clientTasks.isEmpty());
+		assertEquals(1, publishedFrames.size());
+	}
+
+	@Test
 	public void resizedCanvasRejectsOldFrameBeforePublication() throws Exception
 	{
 		useOverlay(new PaintingOverlay());
 		startController();
 		gameFrame();
+		runNextClientTask();
 		onEdt(() ->
 		{
 			clientTasks.remove().run();
@@ -339,9 +437,10 @@ public class PreLoginOverlayControllerTest
 		assertEquals("An invalidated queued frame must not execute the old script", 1, overlay.renderCount);
 		assertEquals(1, publishedFrames.size());
 		gameFrame();
+		runClientTask();
 		assertTrue(clientTasks.isEmpty());
 		assertEquals(1, windowsCreated);
-		verify(window, never()).setFrame(any(BufferedImage.class));
+		verify(window, never()).setFrame(any(BufferedImage.class), any(), any());
 		verify(window, atLeastOnce()).setVisible(false);
 	}
 
@@ -357,6 +456,7 @@ public class PreLoginOverlayControllerTest
 		when(replacement.getWidth()).thenReturn(110);
 		when(replacement.getHeight()).thenReturn(70);
 		when(replacement.getLocationOnScreen()).thenReturn(new Point(40, 50));
+		canvas = replacement;
 		controller.setGameState(GameState.LOGIN_SCREEN, replacement);
 		drainEdt();
 		runClientTask();
@@ -413,6 +513,7 @@ public class PreLoginOverlayControllerTest
 			controller.start();
 		});
 		Canvas replacement = replacementCanvas();
+		canvas = replacement;
 		controller.setGameState(GameState.LOGIN_SCREEN, replacement);
 		drainEdt();
 		gameFrame();
@@ -491,7 +592,17 @@ public class PreLoginOverlayControllerTest
 
 	private void runClientTask() throws Exception
 	{
-		assertEquals("Expected exactly one client-thread render request", 1, clientTasks.size());
+		runNextClientTask();
+		if (!clientTasks.isEmpty())
+		{
+			runNextClientTask();
+		}
+		assertTrue("A frame must complete in at most two client-thread stages", clientTasks.isEmpty());
+	}
+
+	private void runNextClientTask() throws Exception
+	{
+		assertEquals("Expected exactly one client-thread request", 1, clientTasks.size());
 		clientTasks.remove().run();
 		drainEdt();
 	}
@@ -509,10 +620,20 @@ public class PreLoginOverlayControllerTest
 	private static final class PaintingOverlay extends Overlay
 	{
 		private int renderCount;
+		private boolean fail;
+
+		private PaintingOverlay()
+		{
+			setPosition(OverlayPosition.DYNAMIC);
+		}
 
 		@Override
 		public Dimension render(Graphics2D graphics)
 		{
+			if (fail)
+			{
+				throw new IllegalStateException("Temporary render failure");
+			}
 			renderCount++;
 			int coordinate = 5 + (renderCount - 1) * 15;
 			graphics.setColor(renderCount == 1 ? Color.RED : renderCount == 2 ? Color.BLUE : Color.GREEN);

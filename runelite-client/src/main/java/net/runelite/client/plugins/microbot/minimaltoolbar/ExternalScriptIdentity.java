@@ -99,6 +99,11 @@ final class ExternalScriptIdentity
 		return displayName;
 	}
 
+	String getArtifactId()
+	{
+		return artifactId;
+	}
+
 	private static String displayName(Plugin plugin)
 	{
 		PluginDescriptor descriptor =

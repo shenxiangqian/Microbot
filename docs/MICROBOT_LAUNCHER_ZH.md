@@ -27,6 +27,8 @@ net.runelite.client.MicrobotBootstrap.start(...)
 - 原有 RuneLite 参数通常继续转发；正式入口固定归一化 `--noupdate`，并将 `--sessionfile` 替换为本次独立临时目录里尚不存在的 session 路径，以跳过旧 RuneLite 账号会话恢复。
 - 敏感的 Jagex 参数在调用 `MicrobotBootstrap.start()` 前移除，避免出现在 RuneLite 的启动参数日志中。
 - 独立代理参数会转换成 RuneLite 已支持的单个 `-proxy=` 参数，由原代理实现继续处理。
+- `--cpu-limit` 在其他初始化前通过独立 Windows Job Object 限制当前 JVM 的 CPU，
+  不传时不加载对应原生接口，也不修改优先级或 CPU 亲和性。
 
 ## 二、启动流程
 
@@ -34,6 +36,10 @@ net.runelite.client.MicrobotBootstrap.start(...)
 
 ```text
 原始命令行参数
+    ↓
+CpuLimitLaunchArguments.parse(...)
+    ├─ 提取并移除 --cpu-limit，范围 1～100
+    └─ CpuLimitLaunchControl：尽早绑定当前进程的 Windows CPU 硬限额
     ↓
 IndexLaunchArguments.parse(...)
     ├─ 提取 --index
@@ -362,6 +368,9 @@ RuneLite 通知配置。具体实现见本文的“Windows 进程级静音”小
 
 ```text
 runelite-client/src/main/java/net/runelite/client/MicrobotLauncher.java
+runelite-client/src/main/java/net/runelite/client/launcher/CpuLimitLaunchArguments.java
+runelite-client/src/main/java/net/runelite/client/launcher/CpuLimitLaunchControl.java
+runelite-client/src/main/java/net/runelite/client/launcher/WindowsProcessCpuLimitController.java
 runelite-client/src/main/java/net/runelite/client/launcher/DisableSoundsLaunchArguments.java
 runelite-client/src/main/java/net/runelite/client/launcher/DisableSoundsLaunchControl.java
 runelite-client/src/main/java/net/runelite/client/launcher/FpsLaunchArguments.java
@@ -376,6 +385,9 @@ runelite-client/src/main/java/net/runelite/client/launcher/WindowsProcessAudioMu
 职责：
 
 - `MicrobotLauncher`：正式入口；关闭恢复弹窗；协调 Jagex 参数过滤、代理参数转换、RuneLite 启动和启动后角色选择。
+- `CpuLimitLaunchArguments`：解析并移除 `--cpu-limit`，校验整数 `1～100`。
+- `CpuLimitLaunchControl`：尽早应用限额并持有控制器到 JVM 退出。
+- `WindowsProcessCpuLimitController`：创建独立匿名 Windows Job，核验 CPU 硬限额后绑定当前进程。
 - `DisableSoundsLaunchArguments`：解析并移除无值的 `--disable-sounds` 开关。
 - `DisableSoundsLaunchControl`：根据参数启动并持有 Windows 进程静音控制器。
 - `FpsLaunchArguments`：解析并移除 `--fps`，校验 `1–360` 的动态数值。
@@ -753,9 +765,9 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/consolecustom
 
 ## 十八、登录界面脚本画布补丁插件
 
-项目新增普通 Microbot 插件 `Pre-Login Script Canvas`。插件显示在插件列表中且默认启用；
-启用后，不需要修改现有脚本或让脚本额外注册接口，即可让当前运行脚本的动态画布在
-未登录状态下继续显示。
+项目新增普通 Microbot 插件 `Pre-Login Script Canvas`。插件显示在插件列表中且默认启用。
+启用后，当前运行脚本的动态 Overlay 可以在登录、登录中和断线界面继续显示，不需要改动
+脚本调用方式，也不需要替换 RuneLite 的原生 Overlay 渲染入口。插件版本为 `1.2.0`。
 
 实现位置：
 
@@ -763,69 +775,74 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/consolecustom
 runelite-client/src/main/java/net/runelite/client/plugins/microbot/preloginoverlay/
 ├─ PreLoginOverlayPlugin.java
 ├─ PreLoginOverlayController.java
+├─ PreLoginOverlayRenderer.java
 ├─ PreLoginOverlayWindow.java
 ├─ PreLoginOverlayPane.java
 └─ ScriptOverlayLocator.java
+
+runelite-client/src/main/java/net/runelite/client/ui/overlay/
+└─ PreLoginOverlayRenderSupport.java
 ```
+
+`PreLoginOverlayRenderSupport` 是新增的薄桥接类，只复用 `OverlayManager` 已有的原点换算
+和原生优先级比较器。没有修改 `Overlay.java`、`OverlayRenderer.java`、`OverlayManager.java`、
+`callback/Hooks.java`、`ClientUI.java` 或任何现有脚本。
 
 自动发现规则：
 
 - 监听 `ScriptStarted`，优先跟踪最近启动且仍在运行的 `Script`。
-- 插件在启用时晚于脚本启动，也会扫描活动插件中的 `Script` 字段并检查
+- 插件在脚本已经启动后才启用时，会扫描活动插件中的 `Script` 字段并检查
   `Script.isRunning()`。
-- 外部 JAR 没有把 `Script` 保存在普通字段时，使用现有 `PluginResources` 按
-  ClassLoader 检查是否存在运行中的脚本。
-- 从候选所有者中明确排除 `ShortestPathPlugin`（Web Walker）。其基础服务循环始终
-  存活，不能据此判定用户启动了脚本；普通扫描、最近启动脚本及资源注册表后备路径
-  均使用同一规则，避免没有用户脚本时仍逐帧提交空白透明画布。不会笼统排除隐藏或
-  `alwaysOn` 的用户脚本，内部脚本与外部 JAR 脚本继续兼容。
-- 从 `OverlayManager` 的实时列表中选择归属于当前脚本插件的
-  `OverlayPosition.DYNAMIC` Overlay。归属可以来自 `Overlay.getPlugin()`、插件持有的
-  Overlay 字段、外部 JAR ClassLoader 或相同插件包。
-- 普通固定位置的信息面板不会被自动搬到登录界面，避免面板在未登录时读取玩家、背包
-  或 Widget 数据。
+- 外部 JAR 没有把 `Script` 保存在普通字段时，使用 `PluginResources` 按 ClassLoader
+  检查是否存在运行中的脚本。
+- `ShortestPathPlugin`（Web Walker）被明确排除。它的基础服务循环始终存活，不能单独
+  说明用户脚本正在运行。隐藏插件、常驻插件、内部脚本和外部 JAR 脚本仍按运行状态参与
+  发现。
+- 从 `OverlayManager` 的实时列表中选择当前脚本插件拥有的 `OverlayPosition.DYNAMIC`
+  Overlay。归属依据可以是 `Overlay.getPlugin()`、插件持有的 Overlay 字段、外部 JAR 的
+  ClassLoader 或相同插件包。
+- `OverlayLayer.MANUAL` 依赖 Widget 绘制钩子，透明窗口无法复现这条路径，因此跳过。
+  固定位置的信息面板也不会被自动搬到登录界面。
 
 绘制流程：
 
-- 原生 `OverlayRenderer` 在非 `LOGGED_IN` 状态会直接跳过所有 Overlay，因此补丁不
-  调用或替换原生渲染器。
-- 通过 `DrawManager` 的游戏帧回调驱动刷新，移除原先独立运行的 33 毫秒 Swing
-  `Timer`。`--fps 10` 将实际游戏帧限制到约 10 FPS 时，补丁也随这些游戏帧刷新，
-  不会额外按约 30 FPS 生成画布。
-- 当前脚本和画布的自动发现结果会缓存约 250 毫秒；脚本、插件或游戏状态变化时请求
-  更新，支持脚本切换、停止以及外部 JAR 重载。
-- 先确认存在运行中的脚本及符合规则的 Overlay；没有可绘制画布时，不创建透明窗口
-  或图片缓冲，也不提交空帧。
-- 上述判断依据脚本所有者及 Overlay 注册情况，而不是 `render()` 返回值；合法画布
-  即使绘制后返回 `null` 也继续显示，不会为判断空白而逐像素扫描图片。
-- 每个需要绘制的游戏帧由客户端线程调用脚本 Overlay 的 `render(Graphics2D)`；
-  Swing EDT 只负责将完整帧提交给独立的透明 `JWindow`。
-- 透明 `BufferedImage` 使用可复用的双缓冲，不再每帧创建整张图片。每帧先清空后缓冲
-  的旧内容再绘制，完整帧交给 EDT 后切换前后缓冲，避免渲染线程和显示线程同时改写
-  同一张图片；仅在首次需要绘制或 Canvas 尺寸变化时创建或重建缓冲。
-- `JWindow` 以 RuneLite 主窗口为 owner，并持续跟随游戏 Canvas 的屏幕坐标和尺寸；
-  它不再作为轻量 Swing 组件覆盖在重量级 AWT Canvas 的组件层级中，避免 Windows
-  轻量级/重量级组件混合导致 Canvas 被裁剪成黑色。
-- 在 Windows 上通过 JNA 设置 `WS_EX_LAYERED`、`WS_EX_TRANSPARENT`、
-  `WS_EX_NOACTIVATE` 和 `WS_EX_TOOLWINDOW` 扩展样式，使透明窗口鼠标穿透、不会获取
-  焦点，也不会在任务栏形成独立窗口；登录界面的鼠标和键盘输入仍由游戏 Canvas 接收。
-- `LOGIN_SCREEN`、`LOGGING_IN`、`CONNECTION_LOST` 等未登录状态启用桥接绘制；进入
-  `LOGGED_IN` 后立即清除并隐藏桥接层，恢复 RuneLite 原生 Overlay 绘制，避免重复画面。
-- 检测到脚本停止、画布移除或当前脚本消失时，清除显示内容；状态切换、Canvas 更换和
-  插件停用会让旧渲染结果失效，已排队的过期帧不能重新显示。
-- 某个脚本 Overlay 在未登录时依赖尚不存在的玩家或场景数据而抛出异常时，只跳过该
-  Overlay 当前帧，并对同一 Overlay 类型最多记录一次调试信息。
-- 插件关闭时解除游戏帧回调、销毁透明窗口，清空图片缓冲及所有画布引用。
+- 原生 `OverlayRenderer` 在非 `LOGGED_IN` 状态会直接返回。补丁使用自己的通道，只在
+  未登录状态绘制，进入 `LOGGED_IN` 后清理并隐藏桥接层，恢复原生 Overlay 绘制。
+- `DrawManager` 的每帧回调负责提交刷新。没有独立 Swing 定时器，所以 `--fps 10` 时补丁
+  也跟随实际游戏帧，不会额外生成约 30 FPS 的画布。
+- 脚本和 Overlay 的发现结果缓存约 250 毫秒。脚本启动、停止、插件变化和游戏状态变化
+  会使缓存失效，支持脚本切换和外部 JAR 重载。
+- ClientThread 捕获几何信息、发现 Overlay 并调用 `render(Graphics2D)`。每个请求都在
+  绘制前后重新捕获几何信息，尺寸或 Canvas 发生变化时拒绝该帧，防止旧坐标画到新画布。
+- Renderer 使用 `Client.getRealDimensions()` 创建逻辑尺寸的图片，再在 Swing EDT 按
+  `getStretchedDimensions()` 显式拉伸。Swing 自己负责桌面 DPI 变换，避免把游戏拉伸和
+  系统 DPI 重复计算。
+- 原点位置复用原生 `computeAbsolutePosition()`。位置先按原生规则计算，再按父边界和逻辑
+  画布边界夹取。固定模式沿用 viewport 裁剪，其他模式沿用 Canvas 裁剪；绘制完成后恢复
+  Overlay 原始 bounds 的位置，避免登录界面的临时夹取污染后续原生布局。
+- Overlay 按 layer 和原生动态优先级排序。每个 Overlay 使用独立的 Graphics 副本，某个
+  Overlay 抛异常时只跳过当前 Overlay，不会污染后续绘制的变换、裁剪或画笔状态。
+- 透明 `BufferedImage` 使用可复用的双缓冲。前缓冲交给 Swing 显示后才回收为后备缓冲，
+  后备缓冲先清空再绘制，避免 ClientThread 与 EDT 同时修改正在显示的图片。全部 Overlay
+  绘制失败、脚本消失或画布移除时会清空旧帧，不能残留上一帧画面。
+- 独立透明 `JWindow` 以 RuneLite 主窗口为 owner，持续跟随 Canvas 的屏幕坐标、尺寸、
+  移动、缩放、DPI 和最小化状态。Windows 下通过 JNA 设置分层、鼠标穿透、不激活和工具窗
+  样式，输入仍交给游戏 Canvas。
 
-该实现没有修改 `Overlay.java`、`OverlayRenderer.java`、`OverlayManager.java`、
-`ClientUI.java` 或任何现有脚本。脚本仍按原有方式调用 `overlayManager.add(...)`；补丁
-只是为未登录状态提供额外的兼容绘制通道。
+兼容边界：
 
-回归验证：`.\gradlew.bat :client:runUnitTests --tests '*preloginoverlay*'`。
-测试覆盖空画布不绘制、随游戏帧刷新、双缓冲复用和透明清理、帧请求合并、窗口尺寸和
-游戏状态变化，以及插件关闭再开启后的过期回调；还覆盖真实 Web Walker 类型无用户
-脚本时连续 10 帧不创建窗口、不提交客户端绘制，以及隐藏/常驻用户脚本、外部资源
-后备发现与停止重启。修复版本为 `1.1.1`；离线测试不代表实际 CPU 降幅。
+- 独立透明窗口位于游戏窗口上方，无法精确重现 `ABOVE_SCENE`、`UNDER_WIDGETS` 与游戏
+  Widget 内部的遮挡关系。固定模式仍沿用原生 viewport 裁剪规则。
+- GPU 渲染使用自己的 scaling、shader 和 viewport。Swing 透明窗口只能复用几何与拉伸
+  参数，不能保证与 GPU 路径逐像素一致。
+- 多显示器、多 DPI、窗口缩放和 GPU 组合尚未做真实游戏实机验证，本轮验证为离线单元测试。
+- 依赖登录前才存在的玩家、场景或 Widget 数据的 Overlay 可能在当前帧失败。实现会跳过
+  该 Overlay，并按 Overlay 类型每 60 秒最多记录一条 debug 日志。
+
+回归验证：`.\gradlew.bat :client:runUnitTests --tests '*preloginoverlay*'`，共通过 35 个
+画布相关测试。测试覆盖空画布不绘制、游戏帧刷新、双缓冲复用、透明清理、帧请求合并、
+原点换算、父边界与 viewport 裁剪、游戏拉伸、Swing DPI 变换、窗口移动和最小化恢复、
+几何变化拒绝旧帧、异常隔离、Web Walker 排除、外部资源后备发现以及脚本停止重启。
 
 ## 十九、UI 缓存与启动开销优化
 
@@ -875,6 +892,85 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/preloginoverl
 `1.1.0`、Console Customizer `1.2.0`。音频测试只使用模拟会话和本地 JNA 回调表，未
 访问真实音频设备或改变系统音量；没有启动游戏，实际 CPU 降幅与真实设备通知仍需
 在运行客户端中验证。
+
+## 二十、单客户端 CPU 硬限额
+
+通过正式入口启用：
+
+```powershell
+java -jar microbot-2.6.74.jar --cpu-limit 20 --fps 10 --low-detail
+```
+
+也支持 `--cpu-limit=20`。数值为 `1～100` 的整数，重复参数、缺少值、百分号、
+小数及超出范围都会在客户端启动前报错；不传时不设置限额，不持久写入配置。
+新解析器保留已知参数的值和 `--` 分隔符之后的文本，避免把脚本名、代理密码等
+字面 `--cpu-limit` 误当选项。错误信息不回显输入值。
+
+实现位置：
+
+```text
+runelite-client/src/main/java/net/runelite/client/launcher/
+├─ CpuLimitLaunchArguments.java
+├─ CpuLimitLaunchControl.java
+└─ WindowsProcessCpuLimitController.java
+```
+
+工作方式：
+
+- `MicrobotLauncher.main()` 首先解析并应用限额，之后才执行其他启动控制及
+  `MicrobotBootstrap.start()`，覆盖随后的配置/插件加载、渲染、脚本、JIT 和 GC。
+  JVM 启动及 `javaagent premain` 发生在 `main()` 前，这一部分不在覆盖范围内。
+- 使用已有 JNA 调用 `CreateJobObjectW`、`SetInformationJobObject`、
+  `QueryInformationJobObject`、`AssignProcessToJobObject`；结构信息类为
+  `JobObjectCpuRateControlInformation=15`，结构为两个 4 字节字段，设置
+  `ENABLE | HARD_CAP`，`CpuRate=参数值×100`。
+- 每个 JVM 使用独立匿名 Job，只绑定 `GetCurrentProcess()`，不按进程名搜索、
+  不打开其他客户端进程，不创建共享限额组。没有设置 `KILL_ON_JOB_CLOSE`。
+  该进程之后创建的子进程默认继承 Job 并共享其额度，独立启动的其他客户端不受此
+  Job 限额影响。
+- 先创建、设置并读回核验 Job 配置，最后绑定进程。前面任一步失败时释放本次
+  创建的句柄并保留 Windows 错误码；显式要求限额而无法应用时终止启动，不静默跳过。
+- 控制器持有 Job 句柄到 JVM 退出，不能在引导器返回时关闭。退出时只释放本次
+  创建的 Job 句柄，不关闭当前进程伪句柄、不终止其他进程。
+- Windows 不支持将运行中的进程从 Job 中移除。关闭句柄不代表撤销限额；本功能
+  不提供运行时解除，同 JVM 重复设置同值无操作，不同值拒绝，需要重启更改。
+
+额度口径和兼容边界：
+
+- 当前支持 Windows 8 / Server 2012 及以上。父级 Job、系统策略或启用 DFSS 的
+  远程桌面服务环境可能不允许 CPU rate control，以原生调用结果为准。
+- 没有受 CPU 限额约束的父 Job 时，`20` 表示整个系统 CPU 算力的约 20%，
+  不是某一个逻辑处理器的 20%。例如 8 个逻辑处理器时约相当于 1.6 个逻辑处理器。
+  它只设上限，不预留或强制消耗额度。
+- 如果进程已在其他 Job 中，启动日志会警告父级配额同样适用。嵌套 Job 的百分比
+  相对最近受限父 Job，例如父级 50%、本级 20% 时约为全系统 10%；单次成员检测
+  不会声称已获知所有祖先限额。
+- Windows 在调度周期内执行硬限额，用完预算后本 Job 的线程等待下一周期。
+  任务管理器的瞬时采样可能波动，不保证每个采样点都严格等于或低于参数数字。
+- 限额较低会延长启动、登录和脚本响应，原有基于墙钟的超时不会随之延长；本实现
+  不修改游戏 tick、服务器时间或脚本超时。建议先试 `20`，再按机器和多开数量调整。
+  CPU 限额不限制 GPU、内存、磁盘或网络资源。
+
+定向验证：
+
+```powershell
+.\gradlew.bat :client:runUnitTests `
+  --tests '*CpuLimit*' --tests net.runelite.client.MicrobotLauncherCpuLimitTest `
+  --max-workers=2
+```
+
+单元测试通过模拟 Job API 验证参数、调用顺序、配置回读、失败清理、进程隔离和
+句柄生命周期，不会把测试 JVM、构建进程或正在运行的客户端加入 Job。
+
+本次验证：
+
+- CPU 新功能及既有启动参数相关的 111 项定向测试通过，`checkstyleMain`、
+  `checkstyleTest` 和 `assemble` 通过。
+- 使用独立短命 Java 测试进程执行真实 Windows 设置/查询/绑定，在 8 个逻辑处理器
+  上运行 8 个合成忙线程，设置 20%，约 5.022 秒墙钟内消耗 7.813 秒进程 CPU 时间，
+  折合整机平均约 19.45%。测试进程检测到已有父 Job，未据此推算其所有祖先限额。
+- 该测试没有启动游戏，也没有绑定构建进程、当前命令行或其他客户端。数据用于确认
+  原生限额可生效，不代表真实脚本性能或所有机器的瞬时峰值。
 
 ## `--index`：严格覆盖客户端窗口标题
 

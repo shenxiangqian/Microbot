@@ -7,6 +7,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import net.runelite.client.launcher.CpuLimitLaunchArguments;
+import net.runelite.client.launcher.CpuLimitLaunchControl;
 import net.runelite.client.launcher.DeferredExternalPluginsLaunchControl;
 import net.runelite.client.launcher.DisableSoundsLaunchArguments;
 import net.runelite.client.launcher.DisableSoundsLaunchControl;
@@ -52,8 +54,10 @@ public final class MicrobotLauncher
 
 	public static void main(String[] args) throws Exception
 	{
+		CpuLimitLaunchArguments cpuLimitArguments = CpuLimitLaunchArguments.parse(args);
+		CpuLimitLaunchControl.apply(cpuLimitArguments);
 		System.setProperty("microbot.recovery.prompt", "false");
-		IndexLaunchArguments indexArguments = IndexLaunchArguments.parse(args);
+		IndexLaunchArguments indexArguments = IndexLaunchArguments.parse(cpuLimitArguments.getForwardedArguments());
 		DisableSoundsLaunchArguments disableSoundsArguments = DisableSoundsLaunchArguments.parse(
 			indexArguments.getForwardedArguments());
 		LowDetailLaunchArguments lowDetailArguments = LowDetailLaunchArguments.parse(disableSoundsArguments.getForwardedArguments());

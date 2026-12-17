@@ -53,7 +53,6 @@ public class ExternalScriptLaunchController
 
 	private Plugin currentPlugin;
 	private Plugin lastPlugin;
-	private Plugin restartingPlugin;
 	private ExternalScriptIdentity currentIdentity;
 	private ExternalScriptIdentity lastIdentity;
 	private boolean initialized;
@@ -144,7 +143,6 @@ public class ExternalScriptLaunchController
 		scriptControlToolbar.setTransitioning(false);
 		currentPlugin = null;
 		currentIdentity = null;
-		restartingPlugin = null;
 		reloadingPlugins = false;
 	}
 
@@ -178,10 +176,6 @@ public class ExternalScriptLaunchController
 		if (plugin == currentPlugin)
 		{
 			currentPlugin = null;
-			if (plugin == restartingPlugin)
-			{
-				return;
-			}
 			Plugin replacement = findFirstActiveExternalPlugin();
 			if (replacement == null)
 			{
@@ -679,22 +673,63 @@ public class ExternalScriptLaunchController
 			return;
 		}
 
-		reloadingPlugins = true;
 		long generation = transitionGeneration;
-		CompletableFuture<OperationResult> refresh;
+		MouseSpeedService.reset();
+		CompletableFuture<Void> resume;
 		try
 		{
-			refresh = livePluginManager.rescan();
+			resume = ScriptPauseController.isPaused()
+				? ScriptPauseController.setPaused(false)
+				: CompletableFuture.completedFuture(null);
 		}
 		catch (RuntimeException ex)
 		{
-			reloadingPlugins = false;
 			finishTransition();
 			showError("重启脚本失败", ex.getMessage());
 			return;
 		}
 
-		refresh.whenComplete((result, error) ->
+		resume.whenComplete((ignored, error) ->
+			SwingUtilities.invokeLater(() ->
+			{
+				if (!isCurrentTransition(generation))
+				{
+					return;
+				}
+				if (error != null)
+				{
+					finishTransition();
+					synchronizeWithActivePlugins();
+					synchronizePauseState();
+					showError("重启脚本失败", errorMessage(error));
+					return;
+				}
+
+				reloadScriptForRestart(identity, generation);
+			}));
+	}
+
+	private void reloadScriptForRestart(
+		ExternalScriptIdentity identity,
+		long generation)
+	{
+		reloadingPlugins = true;
+		CompletableFuture<OperationResult> reload;
+		try
+		{
+			reload = livePluginManager.reload(identity.getArtifactId());
+		}
+		catch (RuntimeException ex)
+		{
+			reloadingPlugins = false;
+			finishTransition();
+			synchronizeWithActivePlugins();
+			synchronizePauseState();
+			showError("重启脚本失败", ex.getMessage());
+			return;
+		}
+
+		reload.whenComplete((result, error) ->
 			SwingUtilities.invokeLater(() ->
 			{
 				if (!isCurrentTransition(generation))
@@ -706,6 +741,8 @@ public class ExternalScriptLaunchController
 					"重启脚本失败", result, error))
 				{
 					finishTransition();
+					synchronizeWithActivePlugins();
+					synchronizePauseState();
 					return;
 				}
 
@@ -723,29 +760,17 @@ public class ExternalScriptLaunchController
 					return;
 				}
 
-				runAfterResume(
-					"重启脚本失败",
-					() -> restartOrAdoptPlugin(target, replacement));
+				boolean running = pluginManager.isPluginActive(replacement)
+					|| startPlugin(replacement, "重启脚本失败");
+				if (running)
+				{
+					manage(replacement);
+					scriptControlToolbar.onRestartSucceeded();
+				}
+				finishTransition();
+				synchronizeWithActivePlugins();
+				synchronizePauseState();
 			}));
-	}
-
-	private void restartOrAdoptPlugin(Plugin previous, Plugin replacement)
-	{
-		boolean running;
-		if (replacement == previous)
-		{
-			running = restartPlugin(replacement);
-		}
-		else
-		{
-			running = pluginManager.isPluginActive(replacement)
-				|| startPlugin(replacement, "重启脚本失败");
-		}
-		if (running)
-		{
-			manage(replacement);
-			scriptControlToolbar.onRestartSucceeded();
-		}
 	}
 
 	private void runAfterResume(String failureTitle, Runnable action)
@@ -806,34 +831,6 @@ public class ExternalScriptLaunchController
 		catch (PluginInstantiationException ex)
 		{
 			showError("停止脚本失败", ex.getMessage());
-		}
-	}
-
-	private boolean restartPlugin(Plugin plugin)
-	{
-		MouseSpeedService.reset();
-		restartingPlugin = plugin;
-		try
-		{
-			pluginManager.setPluginEnabled(plugin, false);
-			pluginManager.stopPlugin(plugin);
-			pluginManager.setPluginEnabled(plugin, true);
-			boolean started = pluginManager.startPlugin(plugin);
-			if (!started && !pluginManager.isPluginActive(plugin))
-			{
-				showError("重启脚本失败", "插件管理器没有重新启动当前脚本。");
-				return false;
-			}
-			return true;
-		}
-		catch (PluginInstantiationException ex)
-		{
-			showError("重启脚本失败", ex.getMessage());
-			return false;
-		}
-		finally
-		{
-			restartingPlugin = null;
 		}
 	}
 

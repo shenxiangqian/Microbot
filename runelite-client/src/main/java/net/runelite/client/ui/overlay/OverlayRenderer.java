@@ -272,8 +272,7 @@ public class OverlayRenderer extends MouseAdapter
 	private void renderOverlays(final Graphics2D graphics, Collection<Overlay> overlays, final OverlayLayer layer)
 	{
 		if (overlays == null
-			|| overlays.isEmpty()
-			|| client.getGameState() != GameState.LOGGED_IN)
+			|| overlays.isEmpty())	//取消 || client.getGameState() != GameState.LOGGED_IN 的判断，是画布可以在登录界面显示
 		{
 			return;
 		}
