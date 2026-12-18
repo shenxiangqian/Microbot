@@ -11,6 +11,9 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Frame;
 import java.awt.GridLayout;
+import java.awt.Rectangle;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.util.List;
@@ -37,10 +40,10 @@ import net.runelite.client.ui.ColorScheme;
 
 final class ExternalScriptSelectionDialog extends JDialog
 {
-	private static final int DIALOG_WIDTH = 780;
-	private static final int DIALOG_HEIGHT = 520;
-	private static final int LIST_WIDTH = 330;
-	private static final int LIST_CELL_WIDTH = 310;
+	private static final int DIALOG_WIDTH = 640;
+	private static final int DIALOG_HEIGHT = 420;
+	private static final int LIST_WIDTH = 325;
+	private static final int LIST_CELL_WIDTH = 295;
 
 	private final List<ExternalScriptListEntry> entries;
 	private final DefaultListModel<ExternalScriptListEntry> listModel =
@@ -132,20 +135,52 @@ final class ExternalScriptSelectionDialog extends JDialog
 				updateSelection(scriptList.getSelectedValue());
 			}
 		});
+		scriptList.addMouseListener(new MouseAdapter()
+		{
+			@Override
+			public void mouseClicked(MouseEvent event)
+			{
+				if (event.getButton() != MouseEvent.BUTTON1
+					|| event.getClickCount() != 2)
+				{
+					return;
+				}
+
+				int index = scriptList.locationToIndex(event.getPoint());
+				if (index < 0)
+				{
+					return;
+				}
+				Rectangle cellBounds = scriptList.getCellBounds(index, index);
+				if (cellBounds == null || !cellBounds.contains(event.getPoint()))
+				{
+					return;
+				}
+
+				scriptList.setSelectedIndex(index);
+				if (startButton.isEnabled())
+				{
+					startButton.doClick();
+				}
+			}
+		});
 
 		JScrollPane listScroll = new JScrollPane(scriptList);
 		listScroll.setPreferredSize(new Dimension(LIST_WIDTH, 0));
+		listScroll.setMinimumSize(new Dimension(LIST_WIDTH, 0));
 
 		details.setEditable(false);
 		details.setContentType("text/html");
 		details.setBackground(ColorScheme.DARKER_GRAY_COLOR);
 		details.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
 		details.setText(emptyDetails());
+		JScrollPane detailsScroll = new JScrollPane(details);
+		detailsScroll.setMinimumSize(new Dimension(190, 0));
 
 		JSplitPane splitPane = new JSplitPane(
 			JSplitPane.HORIZONTAL_SPLIT,
 			listScroll,
-			new JScrollPane(details));
+			detailsScroll);
 		splitPane.setResizeWeight(0.44);
 		splitPane.setDividerLocation(LIST_WIDTH);
 		return splitPane;
@@ -213,9 +248,11 @@ final class ExternalScriptSelectionDialog extends JDialog
 		String description = entry.getDescription().isEmpty()
 			? "未提供描述"
 			: entry.getDescription();
-		return "<html><body style='font-family:sans-serif;color:#dddddd'>"
-			+ "<h2>" + escape(entry.getName()) + "</h2>"
-			+ "<p>" + escape(description) + "</p>"
+		return "<html><body style='font-family:sans-serif;font-size:12px;color:#dddddd'>"
+			+ "<h2 style='font-size:15px;margin-top:0;margin-bottom:8px'>"
+			+ escape(entry.getName()) + "</h2>"
+			+ "<p style='font-size:12px;margin:4px 0'>"
+			+ escape(description) + "</p>"
 			+ tableRow("版本", entry.getInstalledVersion())
 			+ tableRow("作者", entry.getAuthors())
 			+ tableRow("标签", entry.getTags())
@@ -228,14 +265,16 @@ final class ExternalScriptSelectionDialog extends JDialog
 	private static String tableRow(String label, String value)
 	{
 		String displayed = value == null || value.isEmpty() ? "—" : value;
-		return "<p><b>" + escape(label) + "：</b>" + escape(displayed) + "</p>";
+		return "<p style='font-size:12px;margin:4px 0'><b>"
+			+ escape(label) + "：</b>" + escape(displayed) + "</p>";
 	}
 
 	private static String emptyDetails()
 	{
-		return "<html><body style='font-family:sans-serif;color:#aaaaaa'>"
-			+ "<h3>选择一个脚本</h3>"
-			+ "<p>这里会显示脚本的版本、作者、标签和配置支持情况。</p>"
+		return "<html><body style='font-family:sans-serif;font-size:12px;color:#aaaaaa'>"
+			+ "<h3 style='font-size:14px;margin-top:0;margin-bottom:8px'>选择一个脚本</h3>"
+			+ "<p style='font-size:12px;margin:4px 0'>"
+			+ "这里会显示脚本的版本、作者、标签和配置支持情况。</p>"
 			+ "</body></html>";
 	}
 

@@ -4,10 +4,12 @@
  */
 package net.runelite.client.plugins.microbot.minimaltoolbar;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import javax.inject.Inject;
 import javax.inject.Provider;
 import javax.inject.Singleton;
@@ -21,6 +23,8 @@ import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.PluginInstantiationException;
 import net.runelite.client.plugins.PluginManager;
+import net.runelite.client.plugins.microbot.InputSelector;
+import net.runelite.client.plugins.microbot.MicrobotPlugin;
 import net.runelite.client.plugins.microbot.ScriptPauseController;
 import net.runelite.client.plugins.microbot.externalplugins.DeferredExternalPluginCoordinator;
 import net.runelite.client.plugins.microbot.externalplugins.LivePluginManager.OperationResult;
@@ -37,6 +41,15 @@ import org.slf4j.LoggerFactory;
 @Singleton
 public class ExternalScriptLaunchController
 {
+	/** Outcome of a request to stop the script managed by the custom toolbar. */
+	public enum StopResult
+	{
+		STOPPED,
+		NO_RUNNING_SCRIPT,
+		BUSY,
+		FAILED
+	}
+
 	private static final Logger LOG = LoggerFactory.getLogger(
 		ExternalScriptLaunchController.class);
 
@@ -497,17 +510,203 @@ public class ExternalScriptLaunchController
 			return;
 		}
 
-		Config config = pluginManager.getPluginConfigProxy(selected);
+		prepareFreshScriptLaunch(ExternalScriptIdentity.find(
+			selected, livePluginManager.getInstalledPlugins()));
+	}
+
+	void prepareFreshScriptLaunch(ExternalScriptIdentity identity)
+	{
+		requireEventDispatchThread();
+		if (!initialized)
+		{
+			return;
+		}
+		if (identity == null)
+		{
+			showError("脚本启动失败", "无法确定脚本所属的外部 JAR，请重新选择脚本。");
+			return;
+		}
+		synchronizeWithActivePlugins();
+		if (currentPlugin != null || !beginTransition())
+		{
+			return;
+		}
+
+		reloadingPlugins = true;
+		long generation = transitionGeneration;
+		CompletableFuture<OperationResult> refresh;
+		try
+		{
+			// The selection dialog may have been open while its JAR was updated or renamed.
+			refresh = livePluginManager.rescan();
+		}
+		catch (RuntimeException ex)
+		{
+			failFreshScriptLaunch(errorMessage(ex));
+			return;
+		}
+		refresh.whenComplete((result, error) ->
+			SwingUtilities.invokeLater(() ->
+			{
+				if (!isCurrentTransition(generation))
+				{
+					return;
+				}
+				try
+				{
+					if (!isSuccessfulRefresh("脚本启动失败", result, error))
+					{
+						finishFreshScriptLaunch();
+						return;
+					}
+					reloadForFreshScriptLaunch(identity, generation);
+				}
+				catch (RuntimeException ex)
+				{
+					failFreshScriptLaunch(errorMessage(ex));
+				}
+			}));
+	}
+
+	private void reloadForFreshScriptLaunch(
+		ExternalScriptIdentity identity,
+		long generation)
+	{
+		ExternalScriptIdentity freshIdentity = resolveFreshScriptIdentity(identity);
+		Plugin previous = freshIdentity == null ? null : findPlugin(freshIdentity);
+		if (previous == null)
+		{
+			failFreshScriptLaunch("更新后的 JAR 中已不存在脚本：" + identity.getDisplayName());
+			return;
+		}
+		PluginEntry artifact = livePluginManager.getInstalledPlugins().stream()
+			.filter(freshIdentity::matches)
+			.findFirst()
+			.orElseThrow(() -> new IllegalStateException("所选脚本所属的 JAR 已发生变化，请重新选择脚本。"));
+		if (hasRunningScript(artifact))
+		{
+			failFreshScriptLaunch("已有脚本正在运行，请先停止后再启动。");
+			return;
+		}
+
+		// Force a new loader even when the bytes are unchanged. Use the latest artifact ID.
+		CompletableFuture<OperationResult> reload = livePluginManager.reload(artifact.getId());
+		reload.whenComplete((result, error) ->
+			SwingUtilities.invokeLater(() ->
+			{
+				if (!isCurrentTransition(generation))
+				{
+					return;
+				}
+				try
+				{
+					if (!isSuccessfulRefresh("脚本启动失败", result, error))
+					{
+						return;
+					}
+					Plugin replacement = findPlugin(freshIdentity);
+					if (replacement == null || replacement == previous)
+					{
+						showError("脚本启动失败", "未能创建全新的脚本实例，请重新选择脚本。");
+						return;
+					}
+					if (hasRunningScript(artifact))
+					{
+						showError("脚本启动失败", "已有脚本正在运行，请先停止后再启动。");
+						return;
+					}
+					launchFreshPlugin(replacement);
+				}
+				catch (RuntimeException ex)
+				{
+					showError("脚本启动失败", errorMessage(ex));
+				}
+				finally
+				{
+					finishFreshScriptLaunch();
+				}
+			}));
+	}
+
+	private ExternalScriptIdentity resolveFreshScriptIdentity(ExternalScriptIdentity identity)
+	{
+		List<PluginEntry> artifacts = livePluginManager.getInstalledPlugins();
+		Plugin candidate = findPlugin(identity);
+		if (candidate != null)
+		{
+			return ExternalScriptIdentity.find(candidate, artifacts);
+		}
+
+		// A rename and an updated manifest can change both old identity anchors.
+		// Only fall back to an unambiguous, fully qualified entry class.
+		for (Plugin plugin : microbotPluginManager.getInstalledPlugins())
+		{
+			if (identity.matches(plugin))
+			{
+				if (candidate != null)
+				{
+					return null;
+				}
+				candidate = plugin;
+			}
+		}
+		if (candidate == null)
+		{
+			return null;
+		}
+		String className = candidate.getClass().getName();
+		long owners = artifacts.stream()
+			.filter(entry -> entry.getClassNames().contains(className))
+			.count();
+		return owners == 1 ? ExternalScriptIdentity.find(candidate, artifacts) : null;
+	}
+
+	private boolean hasRunningScript(PluginEntry artifact)
+	{
+		return pluginManager.getActivePlugins().stream().anyMatch(plugin ->
+			isExternalPlugin(plugin)
+				|| artifact.getClassNames().contains(plugin.getClass().getName()));
+	}
+
+	private void failFreshScriptLaunch(String message)
+	{
+		finishFreshScriptLaunch();
+		showError("脚本启动失败", message);
+	}
+
+	private void finishFreshScriptLaunch()
+	{
+		reloadingPlugins = false;
+		// Reload replaces every instance in the JAR, including a previously managed sibling.
+		if (lastPlugin != null
+			&& !microbotPluginManager.getInstalledPlugins().contains(lastPlugin))
+		{
+			lastPlugin = lastIdentity == null ? null : findPlugin(lastIdentity);
+			lastIdentity = ExternalScriptIdentity.find(
+				lastPlugin, livePluginManager.getInstalledPlugins());
+		}
+		finishTransition();
+		synchronizeWithActivePlugins();
+		if (currentPlugin == null)
+		{
+			currentIdentity = null;
+		}
+		synchronizePauseState();
+	}
+
+	private void launchFreshPlugin(Plugin plugin)
+	{
+		Config config = pluginManager.getPluginConfigProxy(plugin);
 		ConfigDescriptor configDescriptor = config == null
 			? null
 			: configManager.getConfigDescriptor(config);
 		if (configDescriptor != null)
 		{
-			openConfiguration(selected);
+			openConfiguration(plugin);
 		}
-		else
+		else if (startPlugin(plugin, "脚本启动失败"))
 		{
-			startDirectly(selected);
+			manage(plugin);
 		}
 	}
 
@@ -523,31 +722,6 @@ public class ExternalScriptLaunchController
 		catch (RuntimeException ex)
 		{
 			showError("无法打开脚本配置", ex.getMessage());
-		}
-	}
-
-	private void startDirectly(Plugin plugin)
-	{
-		if (!beginTransition())
-		{
-			return;
-		}
-		pluginManager.setPluginEnabled(plugin, true);
-		try
-		{
-			boolean started = pluginManager.startPlugin(plugin);
-			if (!started && !pluginManager.isPluginActive(plugin))
-			{
-				showError("脚本启动失败", "插件管理器没有启动所选脚本。");
-			}
-		}
-		catch (PluginInstantiationException ex)
-		{
-			showError("脚本启动失败", ex.getMessage());
-		}
-		finally
-		{
-			finishTransition();
 		}
 	}
 
@@ -589,6 +763,15 @@ public class ExternalScriptLaunchController
 					&& pluginManager.isPluginActive(target)
 					&& ScriptPauseController.isPaused())
 				{
+					try
+					{
+						invokeInputSelectorAction(
+							pluginManager.getActivePlugins(), true);
+					}
+					catch (RuntimeException ex)
+					{
+						showError("启用输入失败", errorMessage(ex));
+					}
 					scriptControlToolbar.onPauseSucceeded();
 				}
 			}));
@@ -632,21 +815,150 @@ public class ExternalScriptLaunchController
 					&& pluginManager.isPluginActive(target)
 					&& !ScriptPauseController.isPaused())
 				{
+					try
+					{
+						invokeInputSelectorAction(
+							pluginManager.getActivePlugins(), false);
+					}
+					catch (RuntimeException ex)
+					{
+						showError("禁用输入失败", errorMessage(ex));
+					}
 					scriptControlToolbar.onResumeSucceeded();
 				}
 			}));
 	}
 
+	static void invokeInputSelectorAction(
+		Iterable<? extends Plugin> activePlugins,
+		boolean enable)
+	{
+		MicrobotPlugin microbotPlugin = null;
+		for (Plugin plugin : activePlugins)
+		{
+			if (plugin instanceof MicrobotPlugin)
+			{
+				microbotPlugin = (MicrobotPlugin) plugin;
+				break;
+			}
+		}
+		if (microbotPlugin == null)
+		{
+			throw new IllegalStateException(
+				"Microbot plugin is not active; input control is unavailable.");
+		}
+
+		InputSelector inputSelector = findInputSelector(microbotPlugin);
+		if (inputSelector == null)
+		{
+			throw new IllegalStateException(
+				"Input selector is not initialized.");
+		}
+		if (enable)
+		{
+			inputSelector.enableClick();
+		}
+		else
+		{
+			inputSelector.disableClick();
+		}
+	}
+
+	private static InputSelector findInputSelector(MicrobotPlugin microbotPlugin)
+	{
+		for (Class<?> type = microbotPlugin.getClass();
+			type != null;
+			type = type.getSuperclass())
+		{
+			for (Field field : type.getDeclaredFields())
+			{
+				if (!InputSelector.class.isAssignableFrom(field.getType()))
+				{
+					continue;
+				}
+				try
+				{
+					if (!field.trySetAccessible())
+					{
+						throw new IllegalStateException(
+							"Input selector is not accessible.");
+					}
+					return (InputSelector) field.get(microbotPlugin);
+				}
+				catch (IllegalAccessException ex)
+				{
+					throw new IllegalStateException(
+						"Could not access the input selector.", ex);
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Requests the same stop operation as the custom script toolbar's Stop button.
+	 * The request is marshalled to the Swing event thread and the future completes
+	 * after the script and toolbar state have been updated. Scripts should observe
+	 * the future asynchronously instead of waiting on the client or Swing thread.
+	 * Scripts can obtain this controller through
+	 * {@code Microbot.getInjector().getInstance(ExternalScriptLaunchController.class)}.
+	 *
+	 * @return the stop outcome, or a failed future if the request could not be queued
+	 */
+	public CompletableFuture<StopResult> stopCurrentScriptAsync()
+	{
+		CompletableFuture<StopResult> result = new CompletableFuture<>();
+		Runnable request = () ->
+		{
+			try
+			{
+				stopCurrentScript(result);
+			}
+			catch (RuntimeException ex)
+			{
+				result.completeExceptionally(ex);
+			}
+		};
+		if (SwingUtilities.isEventDispatchThread())
+		{
+			request.run();
+		}
+		else
+		{
+			try
+			{
+				SwingUtilities.invokeLater(request);
+			}
+			catch (RuntimeException ex)
+			{
+				result.completeExceptionally(ex);
+			}
+		}
+		return result;
+	}
+
 	private void stopCurrentScript()
 	{
+		stopCurrentScript(null);
+	}
+
+	private void stopCurrentScript(CompletableFuture<StopResult> result)
+	{
 		Plugin target = currentPlugin;
-		if (target == null || !beginTransition())
+		if (target == null)
 		{
+			completeStopRequest(result, StopResult.NO_RUNNING_SCRIPT);
+			return;
+		}
+		if (!beginTransition())
+		{
+			completeStopRequest(result, StopResult.BUSY);
 			return;
 		}
 		runAfterResume(
 			"停止脚本失败",
-			() -> stopPlugin(target));
+			() -> stopPlugin(target),
+			result);
 	}
 
 	private void restartCurrentScript()
@@ -705,6 +1017,67 @@ public class ExternalScriptLaunchController
 					return;
 				}
 
+				rescanScriptForRestart(target, identity, generation);
+			}));
+	}
+
+	private void rescanScriptForRestart(
+		Plugin target,
+		ExternalScriptIdentity identity,
+		long generation)
+	{
+		reloadingPlugins = true;
+		CompletableFuture<OperationResult> refresh;
+		try
+		{
+			refresh = livePluginManager.rescan();
+		}
+		catch (RuntimeException ex)
+		{
+			reloadingPlugins = false;
+			finishTransition();
+			synchronizeWithActivePlugins();
+			synchronizePauseState();
+			showError("重启脚本失败", ex.getMessage());
+			return;
+		}
+
+		refresh.whenComplete((result, error) ->
+			SwingUtilities.invokeLater(() ->
+			{
+				if (!isCurrentTransition(generation))
+				{
+					return;
+				}
+
+				Plugin replacement = findPlugin(identity);
+				if (pluginWasReplacedByRescan(target, replacement))
+				{
+					// Rescan already loaded the updated artifact and preserved the old
+					// plugin's enabled/running state. Avoid loading it a second time.
+					reloadingPlugins = false;
+					completeRestart(replacement);
+					return;
+				}
+
+				if (!isSuccessfulRefresh("重启脚本失败", result, error))
+				{
+					reloadingPlugins = false;
+					finishTransition();
+					synchronizeWithActivePlugins();
+					synchronizePauseState();
+					return;
+				}
+
+				if (replacement == null)
+				{
+					reloadingPlugins = false;
+					failRestartForMissingScript(identity);
+					return;
+				}
+
+				// The installed instance did not change, so this is an ordinary
+				// restart rather than an update discovered by the rescan.
 				reloadScriptForRestart(identity, generation);
 			}));
 	}
@@ -749,31 +1122,48 @@ public class ExternalScriptLaunchController
 				Plugin replacement = findPlugin(identity);
 				if (replacement == null)
 				{
-					currentPlugin = null;
-					currentIdentity = null;
-					finishTransition();
-					scriptControlToolbar.onStopSucceeded();
-					showError(
-						"重启脚本失败",
-						"更新后的 JAR 中已不存在脚本："
-							+ identity.getDisplayName());
+					failRestartForMissingScript(identity);
 					return;
 				}
 
-				boolean running = pluginManager.isPluginActive(replacement)
-					|| startPlugin(replacement, "重启脚本失败");
-				if (running)
-				{
-					manage(replacement);
-					scriptControlToolbar.onRestartSucceeded();
-				}
-				finishTransition();
-				synchronizeWithActivePlugins();
-				synchronizePauseState();
+				completeRestart(replacement);
 			}));
 	}
 
-	private void runAfterResume(String failureTitle, Runnable action)
+	private void completeRestart(Plugin replacement)
+	{
+		boolean running = pluginManager.isPluginActive(replacement)
+			|| startPlugin(replacement, "重启脚本失败");
+		if (running)
+		{
+			manage(replacement);
+			scriptControlToolbar.onRestartSucceeded();
+		}
+		finishTransition();
+		synchronizeWithActivePlugins();
+		synchronizePauseState();
+	}
+
+	private void failRestartForMissingScript(ExternalScriptIdentity identity)
+	{
+		currentPlugin = null;
+		currentIdentity = null;
+		finishTransition();
+		scriptControlToolbar.onStopSucceeded();
+		showError(
+			"重启脚本失败",
+			"更新后的 JAR 中已不存在脚本：" + identity.getDisplayName());
+	}
+
+	static boolean pluginWasReplacedByRescan(Plugin original, Plugin replacement)
+	{
+		return replacement != null && replacement != original;
+	}
+
+	private void runAfterResume(
+		String failureTitle,
+		BooleanSupplier action,
+		CompletableFuture<StopResult> result)
 	{
 		long generation = transitionGeneration;
 		CompletableFuture<Void> resume;
@@ -787,6 +1177,7 @@ public class ExternalScriptLaunchController
 		{
 			finishTransition();
 			showError(failureTitle, ex.getMessage());
+			completeStopRequest(result, StopResult.FAILED);
 			return;
 		}
 
@@ -795,17 +1186,24 @@ public class ExternalScriptLaunchController
 			{
 				if (!isCurrentTransition(generation))
 				{
+					completeStopRequest(result, StopResult.FAILED);
 					return;
 				}
 				if (error != null)
 				{
 					finishTransition();
 					showError(failureTitle, errorMessage(error));
+					completeStopRequest(result, StopResult.FAILED);
 					return;
 				}
+				boolean stopped = false;
 				try
 				{
-					action.run();
+					stopped = action.getAsBoolean();
+				}
+				catch (RuntimeException ex)
+				{
+					showError(failureTitle, errorMessage(ex));
 				}
 				finally
 				{
@@ -813,10 +1211,13 @@ public class ExternalScriptLaunchController
 					synchronizeWithActivePlugins();
 					synchronizePauseState();
 				}
+				completeStopRequest(
+					result,
+					stopped ? StopResult.STOPPED : StopResult.FAILED);
 			}));
 	}
 
-	private void stopPlugin(Plugin plugin)
+	private boolean stopPlugin(Plugin plugin)
 	{
 		MouseSpeedService.reset();
 		pluginManager.setPluginEnabled(plugin, false);
@@ -826,11 +1227,31 @@ public class ExternalScriptLaunchController
 			if (!stopped && pluginManager.isPluginActive(plugin))
 			{
 				showError("停止脚本失败", "插件管理器没有停止当前脚本。");
+				return false;
 			}
+			return !pluginManager.isPluginActive(plugin);
 		}
 		catch (PluginInstantiationException ex)
 		{
 			showError("停止脚本失败", ex.getMessage());
+			return false;
+		}
+	}
+
+	private static void completeStopRequest(
+		CompletableFuture<StopResult> result,
+		StopResult stopResult)
+	{
+		if (result != null)
+		{
+			if (SwingUtilities.isEventDispatchThread())
+			{
+				result.completeAsync(() -> stopResult);
+			}
+			else
+			{
+				result.complete(stopResult);
+			}
 		}
 	}
 

@@ -22,7 +22,7 @@ import net.runelite.client.ui.ClientUI;
 @PluginDescriptor(
 	name = PluginDescriptor.Default + "Minimal Microbot Toolbar",
 	description = "Hides nonessential Microbot toolbar buttons",
-	version = "1.0.4",
+	version = "1.0.5",
 	enabledByDefault = true
 )
 public class MinimalMicrobotToolbarPlugin extends Plugin

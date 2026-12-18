@@ -4,16 +4,22 @@
  */
 package net.runelite.client.plugins.microbot.minimaltoolbar;
 
+import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.microbot.InputSelector;
+import net.runelite.client.plugins.microbot.MicrobotPlugin;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertSame;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 public class ExternalScriptLaunchControllerTest
 {
@@ -38,6 +44,64 @@ public class ExternalScriptLaunchControllerTest
 			ExternalScriptLaunchController.selectRestartTarget(
 				currentPlugin,
 				lastPlugin));
+	}
+
+	@Test
+	public void rescanReplacementMeansPluginWasAlreadyRestarted()
+	{
+		Plugin original = new TestPlugin();
+		Plugin replacement = new TestPlugin();
+
+		assertTrue(ExternalScriptLaunchController.pluginWasReplacedByRescan(
+			original,
+			replacement));
+	}
+
+	@Test
+	public void unchangedOrMissingPluginDoesNotCountAsRescanReplacement()
+	{
+		Plugin original = new TestPlugin();
+
+		assertFalse(ExternalScriptLaunchController.pluginWasReplacedByRescan(
+			original,
+			original));
+		assertFalse(ExternalScriptLaunchController.pluginWasReplacedByRescan(
+			original,
+			null));
+	}
+
+	@Test
+	public void invokesEnableInputActionOnMicrobotSelector() throws Exception
+	{
+		InputSelector inputSelector = mock(InputSelector.class);
+		MicrobotPlugin microbotPlugin = microbotWithInputSelector(inputSelector);
+
+		ExternalScriptLaunchController.invokeInputSelectorAction(
+			Collections.singletonList(microbotPlugin), true);
+
+		verify(inputSelector).enableClick();
+	}
+
+	@Test
+	public void invokesDisableInputActionOnMicrobotSelector() throws Exception
+	{
+		InputSelector inputSelector = mock(InputSelector.class);
+		MicrobotPlugin microbotPlugin = microbotWithInputSelector(inputSelector);
+
+		ExternalScriptLaunchController.invokeInputSelectorAction(
+			Collections.singletonList(microbotPlugin), false);
+
+		verify(inputSelector).disableClick();
+	}
+
+	private static MicrobotPlugin microbotWithInputSelector(
+		InputSelector inputSelector) throws Exception
+	{
+		MicrobotPlugin microbotPlugin = mock(MicrobotPlugin.class);
+		Field field = MicrobotPlugin.class.getDeclaredField("inputSelector");
+		field.setAccessible(true);
+		field.set(microbotPlugin, inputSelector);
+		return microbotPlugin;
 	}
 
 	@Test

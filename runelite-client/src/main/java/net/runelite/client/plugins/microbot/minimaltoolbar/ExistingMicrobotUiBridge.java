@@ -41,6 +41,9 @@ final class ExistingMicrobotUiBridge
 		}
 
 		clientToolbar.openPanel(navigation);
+		// The loader publishes its change event asynchronously. Refresh before looking
+		// up the newly created plugin by identity in the existing configuration UI.
+		pluginListPanel.rebuildPluginList();
 		try
 		{
 			openConfigurationPanelMethod.invoke(pluginListPanel, plugin);

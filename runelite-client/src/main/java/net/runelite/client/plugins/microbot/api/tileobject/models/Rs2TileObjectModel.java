@@ -574,19 +574,19 @@ public class Rs2TileObjectModel implements TileObject, IEntity {
                 objName = objComp.getName();
             }
 
-            if (!recoverFromCantReach()) {
-                return false;
-            }
+//            if (!recoverFromCantReach()) {
+//                return false;
+//            }
 
             int distance = distanceToPlayer();
             if (distance < 0) {
                 return false;
             }
-            if (distance > MAX_INTERACT_DISTANCE) {
-                Microbot.log("Object with id " + getId() + " is not close enough to interact with. Walking to the object....");
-                Rs2Walker.walkTo(CantReachTargetRecovery.templateLocation(getRuneLiteWorldLocation()));
-                return false;
-            }
+//            if (distance > MAX_INTERACT_DISTANCE) {
+//                Microbot.log("Object with id " + getId() + " is not close enough to interact with. Walking to the object....");
+//                Rs2Walker.walkTo(CantReachTargetRecovery.templateLocation(getRuneLiteWorldLocation()));
+//                return false;
+//            }
 
             int param0;
             int param1;
