@@ -1,33 +1,35 @@
 package net.runelite.client.plugins.microbot.jagexcharacterlookup;
 
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
-import com.google.inject.Provides;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.util.List;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import javax.inject.Inject;
+import javax.swing.JDialog;
 import net.runelite.api.Client;
 import net.runelite.client.callback.ClientThread;
-import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.rs.auth.JagexAuthClient;
+import net.runelite.client.ui.ClientUI;
 
 @PluginDescriptor(
 	name = PluginDescriptor.Default + "Jagex Character Lookup",
-	description = "逐条测试账号列表，固定登录世界 361，成功退出后继续下一条",
-	tags = {"microbot", "jagex", "session", "character", "test"},
-	version = "1.2.1",
+	description = "弹窗输入账号列表，逐条登录世界 361 并显示结果和 loginIndex",
+	tags = {"microbot", "jagex", "session", "character", "lookup"},
+	version = "1.5.2",
 	enabledByDefault = false
 )
 public class JagexCharacterLookupPlugin extends Plugin
 {
-	@Inject
-	private JagexCharacterLookupConfig config;
-
 	@Inject
 	private JagexAuthClient authClient;
 
@@ -40,52 +42,107 @@ public class JagexCharacterLookupPlugin extends Plugin
 	@Inject
 	private EventBus events;
 
+	private ScheduledExecutorService executor;
 	private volatile LookupRun activeRun;
-
-	@Provides
-	JagexCharacterLookupConfig provideConfig(ConfigManager configManager)
-	{
-		return configManager.getConfig(JagexCharacterLookupConfig.class);
-	}
+	private JDialog dialog;
+	private JagexCharacterLookupPanel panel;
 
 	@Override
-	protected synchronized void startUp()
+	protected void startUp()
 	{
-		shutDown();
-		String input = config.sessionTokens();
+		if (dialog == null)
+		{
+			executor = Executors.newSingleThreadScheduledExecutor(new ThreadFactoryBuilder()
+				.setNameFormat("jagex-character-lookup-%d").setDaemon(true).build());
+			panel = new JagexCharacterLookupPanel(this::startBatch);
+			dialog = new JDialog(ClientUI.getFrame(), "Jagex Character Lookup", false);
+			dialog.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
+			dialog.addWindowListener(new WindowAdapter()
+			{
+				@Override
+				public void windowClosing(WindowEvent event)
+				{
+					Microbot.stopPlugin(JagexCharacterLookupPlugin.this);
+				}
+			});
+			dialog.setContentPane(panel);
+			dialog.pack();
+			dialog.setMinimumSize(dialog.getSize());
+			dialog.setLocationRelativeTo(dialog.getOwner());
+		}
+		dialog.setVisible(true);
+		dialog.toFront();
+	}
+
+	private synchronized Runnable startBatch(List<JagexCharacterInput> entries,
+		Consumer<JagexCharacterResult> updates, Runnable onFinished)
+	{
+		if (activeRun != null)
+		{
+			activeRun.cancelled.set(true);
+		}
 		LookupRun run = new LookupRun();
 		activeRun = run;
-		JagexCharacterBatch batch = new JagexCharacterBatch(client, clientThread, events, authClient, input,
-			() -> activeRun != run, message -> logForRun(run, message), run.executor::shutdown);
-		run.task = run.executor.scheduleWithFixedDelay(batch, 0, 200, TimeUnit.MILLISECONDS);
+		JagexCharacterBatch batch = new JagexCharacterBatch(client, clientThread, events, authClient, entries,
+			() -> run.cancelled.get() || activeRun != run, ignored -> {},
+			result ->
+			{
+				if (!run.cancelled.get() && activeRun == run)
+				{
+					updates.accept(result);
+				}
+			}, () -> finishRun(run, onFinished));
+		try
+		{
+			// Runs share one executor, so cancellation cannot overlap a pending account lookup.
+			run.task = executor.scheduleWithFixedDelay(batch, 0, 200, TimeUnit.MILLISECONDS);
+		}
+		catch (RuntimeException ex)
+		{
+			activeRun = null;
+			throw ex;
+		}
+		return () -> run.cancelled.set(true);
+	}
+
+	private synchronized void finishRun(LookupRun run, Runnable onFinished)
+	{
+		run.task.cancel(false);
+		if (activeRun == run)
+		{
+			activeRun = null;
+		}
+		onFinished.run();
 	}
 
 	@Override
 	protected synchronized void shutDown()
 	{
-		LookupRun previous = activeRun;
-		activeRun = null;
-		if (previous != null)
+		if (activeRun != null)
 		{
-			previous.task.cancel(true);
-			previous.executor.shutdownNow();
+			activeRun.cancelled.set(true);
+			activeRun = null;
 		}
-	}
-
-	private synchronized void logForRun(LookupRun run, String message)
-	{
-		if (activeRun == run && !Thread.currentThread().isInterrupted())
+		if (panel != null)
 		{
-			Microbot.log(message);
+			panel.clear();
+			if (dialog != null)
+			{
+				dialog.dispose();
+			}
+			panel = null;
+			dialog = null;
+		}
+		if (executor != null)
+		{
+			executor.shutdownNow();
+			executor = null;
 		}
 	}
 
 	private static final class LookupRun
 	{
-		private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(new ThreadFactoryBuilder()
-			.setNameFormat("jagex-character-lookup-%d")
-			.setDaemon(true)
-			.build());
-		private Future<?> task;
+		private final AtomicBoolean cancelled = new AtomicBoolean();
+		private ScheduledFuture<?> task;
 	}
 }

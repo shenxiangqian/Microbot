@@ -21,6 +21,12 @@ final class JagexCharacterLookupTask implements Runnable
 	private final int lineOffset;
 	private final Map<String, Optional<Account[]>> sessions;
 	private final boolean ownsCache;
+	private String failureReason = "查询失败";
+
+	String failureReason()
+	{
+		return failureReason;
+	}
 
 	JagexCharacterLookupTask(JagexAuthClient authClient, String input,
 		BooleanSupplier cancelled, Consumer<String> output)
@@ -79,6 +85,7 @@ final class JagexCharacterLookupTask implements Runnable
 				if (characterId <= 0)
 				{
 					failed++;
+					failureReason = "格式错误";
 					emit(label + "格式错误，请使用 sessionId----characterId 或 Tab 分隔，角色 ID 必须为正整数");
 					if (onCharacter != null)
 					{
@@ -96,6 +103,7 @@ final class JagexCharacterLookupTask implements Runnable
 				if (!accounts.isPresent())
 				{
 					failed++;
+					failureReason = "会话无效或查询异常";
 					emit(label + "查询失败，会话无效或请求异常");
 					if (onCharacter != null)
 					{
@@ -108,11 +116,13 @@ final class JagexCharacterLookupTask implements Runnable
 				if (match == null)
 				{
 					failed++;
+					failureReason = "该会话中未找到指定角色";
 					emit(label + "该会话中未找到指定角色");
 				}
 				else if (match.getDisplayName() == null || match.getDisplayName().isBlank())
 				{
 					failed++;
+					failureReason = "角色名为空";
 					emit(label + "角色名为空");
 				}
 				else
@@ -132,7 +142,7 @@ final class JagexCharacterLookupTask implements Runnable
 			}
 			if (!any)
 			{
-				emit("账号列表为空，请在配置中每行输入一组 sessionId 和 characterId");
+				emit("账号列表为空");
 				return;
 			}
 			emit("完成：成功" + success + "，失败" + failed);

@@ -90,6 +90,8 @@ public class JagexCharacterLoginTest
 		assertContains("已提交登录");
 		assertNoSuccess();
 		assertEquals(0, completions.get());
+		assertNull(login.loginIndex());
+		assertEquals("登录中", login.status());
 		assertFalse(String.join("\n", output).contains(SESSION));
 	}
 
@@ -117,6 +119,7 @@ public class JagexCharacterLoginTest
 		assertNoSuccess();
 		assertEquals(1, completions.get());
 		verifyNoSubmission();
+		assertNull(login.loginIndex());
 	}
 
 	@Test
@@ -148,6 +151,8 @@ public class JagexCharacterLoginTest
 		verify(events, never()).post(any());
 		assertTrue(output.isEmpty());
 		assertEquals(1, completions.get());
+		assertNull(login.loginIndex());
+		assertEquals("已停止", login.status());
 	}
 
 	@Test
@@ -192,6 +197,7 @@ public class JagexCharacterLoginTest
 		assertContains("等待登录界面或输入释放超时");
 		assertEquals(1, completions.get());
 		verifyNoSubmission();
+		assertNull(login.loginIndex());
 	}
 
 	@Test
@@ -218,6 +224,7 @@ public class JagexCharacterLoginTest
 		assertContains("登录后角色与输入账号不一致");
 		assertNoSuccess();
 		assertEquals(1, completions.get());
+		assertNull(login.loginIndex());
 	}
 
 	@Test
@@ -249,6 +256,8 @@ public class JagexCharacterLoginTest
 		assertNoSuccess();
 		assertEquals(1, completions.get());
 		verifySingleSubmission();
+		assertEquals(Integer.valueOf(3), login.loginIndex());
+		assertEquals("登录凭据未通过验证", login.status());
 	}
 
 	@Test
@@ -271,6 +280,7 @@ public class JagexCharacterLoginTest
 		manager.when(() -> LoginManager.authenticationStatus(NAME)).thenReturn(OptionalInt.of(401));
 		LoginLatch.set(NAME, LoginOutcome.SESSION_EXPIRED);
 		when(client.getLoginIndex()).thenReturn(9);
+		manager.when(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME)).thenReturn(true);
 
 		login.run();
 
@@ -279,6 +289,11 @@ public class JagexCharacterLoginTest
 		assertContains("gameState=LOGIN_SCREEN，loginIndex=9");
 		assertFalse(String.join("\n", output).contains(SESSION));
 		assertEquals(1, completions.get());
+		assertEquals(Integer.valueOf(9), login.loginIndex());
+		assertTrue(login.status().contains("登录会话失效"));
+		assertTrue(login.status().contains("HTTP 401"));
+		assertEquals(JagexCharacterLogin.Result.FAILED, login.result());
+		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), never());
 	}
 
 	@Test
@@ -297,6 +312,8 @@ public class JagexCharacterLoginTest
 		assertContains("等待登录结果超时；HTTP 403");
 		assertEquals(1, completions.get());
 		verifySingleSubmission();
+		assertTrue(login.status().contains("HTTP 403"));
+		assertFalse(login.status().contains("封停"));
 	}
 
 	@Test
@@ -314,7 +331,7 @@ public class JagexCharacterLoginTest
 	}
 
 	@Test
-	public void retryScreen9EndsTheAccountWithoutWaitingForLoginTimeout()
+	public void retryScreen9ClassifiesNormalAccountWithoutClaimingWorldEntry()
 	{
 		login.run();
 		when(client.getLoginIndex()).thenReturn(9);
@@ -323,13 +340,22 @@ public class JagexCharacterLoginTest
 		login.run();
 		login.run();
 
-		assertContains("登录失败：loginIndex=9");
+		assertContains("账号正常：loginIndex=9");
+		assertContains("世界 361 总技能 2000 门槛规则");
 		assertContains("继续下一条");
-		assertEquals(JagexCharacterLogin.Result.FAILED, login.result());
+		assertEquals(JagexCharacterLogin.Result.NORMAL, login.result());
+		assertEquals("正常", login.status());
+		assertEquals(Integer.valueOf(9), login.loginIndex());
 		assertEquals(1, completions.get());
 		assertNoSuccess();
 		verifySingleSubmission();
 		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), times(1));
+
+		when(client.getLoginIndex()).thenReturn(10);
+		login.run();
+		assertEquals(Integer.valueOf(9), login.loginIndex());
+		assertEquals("正常", login.status());
+		assertEquals(1, completions.get());
 	}
 
 	@Test
@@ -342,9 +368,11 @@ public class JagexCharacterLoginTest
 
 		login.run();
 
-		assertEquals(JagexCharacterLogin.Result.FAILED, login.result());
+		assertEquals(JagexCharacterLogin.Result.NORMAL, login.result());
 		assertFalse(String.join("", output).contains("等待登录结果超时"));
 		assertContains("loginIndex=9");
+		assertEquals("正常", login.status());
+		assertEquals(Integer.valueOf(9), login.loginIndex());
 	}
 
 	@Test
@@ -353,6 +381,8 @@ public class JagexCharacterLoginTest
 		when(client.getLoginIndex()).thenReturn(9);
 		login.run();
 		assertNull(login.result());
+		assertNull(login.loginIndex());
+		assertFalse("正常".equals(login.status()));
 		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), never());
 		when(client.getGameState()).thenReturn(GameState.LOGGING_IN);
 
@@ -360,6 +390,7 @@ public class JagexCharacterLoginTest
 
 		assertNull(login.result());
 		assertEquals(0, completions.get());
+		assertFalse("正常".equals(login.status()));
 		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), never());
 	}
 
@@ -370,12 +401,129 @@ public class JagexCharacterLoginTest
 		when(client.getLoginIndex()).thenReturn(9);
 		login.run();
 		assertNull(login.result());
+		assertFalse("正常".equals(login.status()));
+		manager.when(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME)).thenReturn(true);
+
+		login.run();
+
+		assertEquals(JagexCharacterLogin.Result.NORMAL, login.result());
+		assertEquals("正常", login.status());
+		assertEquals(Integer.valueOf(9), login.loginIndex());
+		assertEquals(1, completions.get());
+	}
+
+	@Test
+	public void index9DoesNotOverrideAuthenticationRateLimiting()
+	{
+		login.run();
+		when(client.getLoginIndex()).thenReturn(9);
+		manager.when(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME)).thenReturn(true);
+		manager.when(() -> LoginManager.authenticationStatus(NAME)).thenReturn(OptionalInt.of(429));
+
+		login.run();
+
+		assertEquals(JagexCharacterLogin.Result.LOCKED_OUT, login.result());
+		assertTrue(login.status().contains("登录限流"));
+		assertEquals(Integer.valueOf(9), login.loginIndex());
+		assertEquals(1, completions.get());
+		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), never());
+	}
+
+	@Test
+	public void index9DoesNotOverrideAnExplicitRestrictedAccountOutcome()
+	{
+		login.run();
+		when(client.getLoginIndex()).thenReturn(9);
+		manager.when(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME)).thenReturn(true);
+		LoginLatch.set(NAME, LoginOutcome.BANNED);
+
+		login.run();
+
+		assertEquals(JagexCharacterLogin.Result.FAILED, login.result());
+		assertEquals("封停", login.status());
+		assertEquals(Integer.valueOf(9), login.loginIndex());
+		assertEquals(1, completions.get());
+		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), never());
+	}
+
+	@Test
+	public void index9OnAuthenticatorScreenStillRequiresAuthentication()
+	{
+		login.run();
+		when(client.getLoginIndex()).thenReturn(9);
+		when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN_AUTHENTICATOR);
 		manager.when(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME)).thenReturn(true);
 
 		login.run();
 
 		assertEquals(JagexCharacterLogin.Result.FAILED, login.result());
+		assertEquals("需要身份验证器", login.status());
+		assertEquals(Integer.valueOf(9), login.loginIndex());
 		assertEquals(1, completions.get());
+		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), never());
+	}
+
+	@Test
+	public void cancelledIndex9DoesNotClassifyTheAccountAsNormal()
+	{
+		login.run();
+		when(client.getLoginIndex()).thenReturn(9);
+		manager.when(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME)).thenReturn(true);
+		cancelled.set(true);
+
+		login.run();
+
+		assertEquals(JagexCharacterLogin.Result.CANCELLED, login.result());
+		assertEquals("已停止", login.status());
+		assertNull(login.loginIndex());
+		assertEquals(1, completions.get());
+		manager.verify(() -> LoginManager.completeExplicitLoginOnRetryScreen(NAME), never());
+	}
+
+	@Test
+	public void successfulLoginKeepsRealZeroAfterClientReturnsToLoginScreen()
+	{
+		login.run();
+		assertNull(login.loginIndex());
+		loggedIn(361, NAME);
+		when(client.getLoginIndex()).thenReturn(0);
+		login.run();
+		assertEquals(JagexCharacterLogin.Result.SUCCESS, login.result());
+		assertEquals("正常", login.status());
+		assertEquals(Integer.valueOf(0), login.loginIndex());
+
+		when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
+		when(client.getLoginIndex()).thenReturn(10);
+		login.run();
+		assertEquals(Integer.valueOf(0), login.loginIndex());
+		assertEquals("正常", login.status());
+	}
+
+	@Test
+	public void failuresKeepTheirOwnIndexAcrossLaterClientChanges()
+	{
+		login.run();
+		when(client.getLoginIndex()).thenReturn(14);
+		login.run();
+		assertEquals(JagexCharacterLogin.Result.FAILED, login.result());
+		assertEquals(Integer.valueOf(14), login.loginIndex());
+		assertEquals("封停", login.status());
+
+		when(client.getLoginIndex()).thenReturn(3);
+		login.run();
+		assertEquals(Integer.valueOf(14), login.loginIndex());
+		assertEquals(1, completions.get());
+	}
+
+	@Test
+	public void rejectedSubmissionHasNoObservedIndex()
+	{
+		manager.when(() -> LoginManager.loginJagexAccount(eq(SESSION), eq(CHARACTER_ID), eq(NAME),
+			eq(361), any(BooleanSupplier.class))).thenReturn(false);
+		login.run();
+		assertEquals(JagexCharacterLogin.Result.STOPPED, login.result());
+		assertNull(login.loginIndex());
+		assertTrue(login.status().contains("未提交登录"));
 	}
 
 	@Test
@@ -392,6 +540,34 @@ public class JagexCharacterLoginTest
 		assertFalse(String.join("\n", output).contains("private exception"));
 		assertNoSuccess();
 		assertEquals(1, completions.get());
+	}
+
+	@Test
+	public void bannedIndexUsesOneFilterResultEvenWhenHttpDetailsExist()
+	{
+		login.run();
+		when(client.getLoginIndex()).thenReturn(14);
+		manager.when(() -> LoginManager.authenticationStatus(NAME)).thenReturn(OptionalInt.of(403));
+
+		login.run();
+
+		assertEquals(JagexCharacterLogin.Result.FAILED, login.result());
+		assertEquals("封停", login.status());
+		assertEquals(Integer.valueOf(14), login.loginIndex());
+		assertContains("HTTP 403");
+		assertEquals(1, completions.get());
+	}
+
+	@Test
+	public void bannedIndexBeforeSubmissionDoesNotProduceATerminalAccountResult()
+	{
+		when(client.getLoginIndex()).thenReturn(14);
+
+		login.run();
+
+		assertNull(login.result());
+		assertNull(login.loginIndex());
+		assertFalse(login.status().contains("封停"));
 	}
 
 	private void loggedIn(int world, String name)

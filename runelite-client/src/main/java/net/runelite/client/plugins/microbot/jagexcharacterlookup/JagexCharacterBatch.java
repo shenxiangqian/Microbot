@@ -3,6 +3,7 @@ package net.runelite.client.plugins.microbot.jagexcharacterlookup;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
@@ -34,6 +35,7 @@ final class JagexCharacterBatch implements Runnable
 	private final JagexAuthClient authClient;
 	private final BooleanSupplier cancelled;
 	private final Consumer<String> output;
+	private final Consumer<JagexCharacterResult> results;
 	private final Runnable onFinished;
 	private final LongSupplier clock;
 	private final Deque<Row> rows = new ArrayDeque<>();
@@ -41,6 +43,7 @@ final class JagexCharacterBatch implements Runnable
 	private final int total;
 	private volatile State state = State.START;
 	private Row current;
+	private boolean currentFinished;
 	private JagexCharacterLogin login;
 	private String targetName;
 	private long targetHash;
@@ -59,18 +62,33 @@ final class JagexCharacterBatch implements Runnable
 	JagexCharacterBatch(Client client, ClientThread clientThread, EventBus events, JagexAuthClient authClient,
 		String input, BooleanSupplier cancelled, Consumer<String> output, Runnable onFinished, LongSupplier clock)
 	{
+		this(client, clientThread, events, authClient, JagexCharacterInput.parse(input), cancelled, output,
+			ignored -> {}, onFinished, clock);
+	}
+
+	JagexCharacterBatch(Client client, ClientThread clientThread, EventBus events, JagexAuthClient authClient,
+		List<JagexCharacterInput> entries, BooleanSupplier cancelled, Consumer<String> output,
+		Consumer<JagexCharacterResult> results, Runnable onFinished)
+	{
+		this(client, clientThread, events, authClient, entries, cancelled, output, results, onFinished, System::currentTimeMillis);
+	}
+
+	JagexCharacterBatch(Client client, ClientThread clientThread, EventBus events, JagexAuthClient authClient,
+		List<JagexCharacterInput> entries, BooleanSupplier cancelled, Consumer<String> output,
+		Consumer<JagexCharacterResult> results, Runnable onFinished, LongSupplier clock)
+	{
 		this.client = client;
 		this.clientThread = clientThread;
 		this.events = events;
 		this.authClient = authClient;
 		this.cancelled = cancelled;
 		this.output = output;
+		this.results = results;
 		this.onFinished = onFinished;
 		this.clock = clock;
-		String[] lines = (input == null ? "" : input).split("\\R", -1);
-		for (int index = 0; index < lines.length; index++)
+		for (JagexCharacterInput entry : entries)
 		{
-			if (!lines[index].isBlank()) rows.addLast(new Row(index + 1, lines[index]));
+			rows.addLast(new Row(entry));
 		}
 		total = rows.size();
 	}
@@ -112,7 +130,7 @@ final class JagexCharacterBatch implements Runnable
 		Snapshot snapshot = snapshot();
 		if (snapshot == null || snapshot.gameState != GameState.LOGIN_SCREEN || LoginManager.isLoginAttemptActive())
 		{
-			complete("请先退出到登录界面，并等待当前登录结束，再重新启用插件");
+			complete("请先退出到登录界面，并等待当前登录结束，再点击开始重试");
 			return;
 		}
 		emit("开始：共" + total + "条，固定世界 361；每个成功账号退出后继续");
@@ -128,31 +146,54 @@ final class JagexCharacterBatch implements Runnable
 			return;
 		}
 		current = rows.removeFirst();
+		currentFinished = false;
 		login = null;
 		targetName = null;
 		emit(label() + "开始测试（" + (total - rows.size()) + "/" + total + "）");
-		new JagexCharacterLookupTask(authClient, current.text, this::isCancelled, this::emitRaw,
+		if (!current.valid)
+		{
+			failures++;
+			emit(label() + "格式错误，请使用 账号----sessionId----角色ID，角色 ID 必须为正整数");
+			publishCurrent("格式错误", null, true);
+			return;
+		}
+		publishCurrent("查询角色中", null, false);
+		JagexCharacterLookupTask lookup = new JagexCharacterLookupTask(authClient, current.text, this::isCancelled, this::emitRaw,
 			(sessionId, characterId, displayName) ->
 			{
 				targetName = displayName;
 				login = new JagexCharacterLogin(client, clientThread, events, sessionId, characterId, displayName,
 					this::isCancelled, message -> emitRaw(PREFIX + label() + message), () -> {}, clock);
-			}, current.number - 1, sessions).run();
-		current = new Row(current.number, "");
+			}, current.number - 1, sessions);
+		lookup.run();
+		current.text = "";
 		if (isCancelled()) complete(null);
 		else if (login == null)
 		{
 			failures++;
+			publishCurrent(lookup.failureReason(), null, true);
 			state = State.LOOKUP;
 		}
-		else state = State.LOGIN;
+		else
+		{
+			publishCurrent("等待登录", null, false);
+			state = State.LOGIN;
+		}
 	}
 
 	private void observeLogin()
 	{
 		login.run();
 		JagexCharacterLogin.Result result = login.result();
-		if (result == null) return;
+		if (result == null)
+		{
+			publishCurrent(login.status(), login.loginIndex(), false);
+			return;
+		}
+		if (result != JagexCharacterLogin.Result.SUCCESS)
+		{
+			publishCurrent(login.status(), login.loginIndex(), true);
+		}
 		switch (result)
 		{
 			case SUCCESS:
@@ -163,17 +204,20 @@ final class JagexCharacterBatch implements Runnable
 					return;
 				}
 				successes++;
+				publishCurrent(login.status(), login.loginIndex(), true);
 				targetHash = snapshot.accountHash;
 				deadline = clock.getAsLong() + LOGOUT_TIMEOUT_MS;
 				nextLogoutAt = 0;
 				emit(label() + "登录验证成功，正在退出");
 				state = State.LOGOUT;
 				break;
+			case NORMAL:
+				successes++;
+				waitForNextAccount();
+				break;
 			case FAILED:
 				failures++;
-				deadline = clock.getAsLong() + NEXT_TIMEOUT_MS;
-				screenReadyAt = 0;
-				state = State.WAIT_SCREEN;
+				waitForNextAccount();
 				break;
 			case LOCKED_OUT:
 				failures++;
@@ -182,6 +226,31 @@ final class JagexCharacterBatch implements Runnable
 			case CANCELLED: complete(null); break;
 			default: complete(label() + "登录未得到可继续的结果，停止本轮测试"); break;
 		}
+	}
+
+	private void waitForNextAccount()
+	{
+		Integer index = login.loginIndex();
+		if (Integer.valueOf(9).equals(index) || Integer.valueOf(14).equals(index))
+		{
+			if (isCancelled())
+			{
+				complete(null);
+				return;
+			}
+			// These terminal answers need no settling timer. Start the next row in this background turn.
+			state = State.LOOKUP;
+			lookupNext();
+			if (state == State.LOGIN && !isCancelled())
+			{
+				// The login helper still verifies the login screen, request ownership and input readiness.
+				login.run();
+			}
+			return;
+		}
+		deadline = clock.getAsLong() + NEXT_TIMEOUT_MS;
+		screenReadyAt = 0;
+		state = State.WAIT_SCREEN;
 	}
 
 	private void logout()
@@ -284,8 +353,22 @@ final class JagexCharacterBatch implements Runnable
 	private void emit(String message) { emitRaw(PREFIX + message); }
 	private void emitRaw(String message) { if (!isCancelled()) output.accept(message); }
 
+	private void publishCurrent(String status, Integer index, boolean terminal)
+	{
+		if (current != null && !currentFinished)
+		{
+			String displayName = targetName == null ? null : targetName.replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]", " ");
+			results.accept(new JagexCharacterResult(current.rowIndex, displayName, status, index, terminal));
+			currentFinished = terminal;
+		}
+	}
+
 	private void complete(String reason)
 	{
+		if (state == State.DONE)
+		{
+			return;
+		}
 		try
 		{
 			if (reason != null) emit(reason + "；汇总：成功" + successes + "，失败" + failures
@@ -294,6 +377,12 @@ final class JagexCharacterBatch implements Runnable
 		finally
 		{
 			state = State.DONE;
+			String remainingReason = reason == null ? "已停止" : "未查询（" + reason + "）";
+			publishCurrent(reason == null ? "已停止" : reason, login == null ? null : login.loginIndex(), true);
+			for (Row row : rows)
+			{
+				results.accept(new JagexCharacterResult(row.rowIndex, row.valid ? remainingReason : "格式错误", null, true));
+			}
 			rows.clear();
 			sessions.clear();
 			current = null;
@@ -305,8 +394,17 @@ final class JagexCharacterBatch implements Runnable
 	private static final class Row
 	{
 		private final int number;
-		private final String text;
-		private Row(int number, String text) { this.number = number; this.text = text; }
+		private final int rowIndex;
+		private final boolean valid;
+		private String text;
+
+		private Row(JagexCharacterInput entry)
+		{
+			number = entry.lineNumber;
+			rowIndex = entry.rowIndex;
+			valid = entry.valid;
+			text = valid ? entry.sessionId + "----" + entry.characterId : "";
+		}
 	}
 
 	private static final class Snapshot

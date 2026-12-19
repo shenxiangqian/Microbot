@@ -19,7 +19,7 @@ import net.runelite.client.plugins.microbot.util.security.LoginOutcome;
 /** One login, observed on background ticks; no account rotation or profile changes. */
 final class JagexCharacterLogin implements Runnable
 {
-	enum Result { SUCCESS, FAILED, LOCKED_OUT, STOPPED, CANCELLED }
+	enum Result { SUCCESS, NORMAL, FAILED, LOCKED_OUT, STOPPED, CANCELLED }
 
 	static final int WORLD = 361;
 	private static final long READY_TIMEOUT_MS = 15_000;
@@ -42,10 +42,22 @@ final class JagexCharacterLogin implements Runnable
 	private int lastAuthenticationStatus;
 	private volatile boolean finished;
 	private volatile Result result;
+	private volatile Integer loginIndex;
+	private volatile String status = "等待登录";
 
 	Result result()
 	{
 		return result;
+	}
+
+	Integer loginIndex()
+	{
+		return loginIndex;
+	}
+
+	String status()
+	{
+		return status;
 	}
 
 	JagexCharacterLogin(Client client, ClientThread clientThread, EventBus events,
@@ -100,6 +112,18 @@ final class JagexCharacterLogin implements Runnable
 			}
 			if (submitted)
 			{
+				// The snapshot predating submission belongs to the previous login screen.
+				// Only a later observation may be attributed to this explicit attempt.
+				if (state.gameState == GameState.LOGGED_IN && state.playerName != null
+					&& !sameName(state.playerName, displayName))
+				{
+					loginIndex = null;
+				}
+				else if (state.gameState != GameState.LOGGED_IN
+					|| (state.playerName != null && sameName(state.playerName, displayName)))
+				{
+					loginIndex = state.loginIndex;
+				}
 				observeResult(state);
 				if (finished) return;
 			}
@@ -107,7 +131,8 @@ final class JagexCharacterLogin implements Runnable
 			{
 				finish(submitted ? "等待登录结果超时" + authenticationDetail()
 					+ "；gameState=" + state.gameState + "，loginIndex=" + state.loginIndex + "，本轮结束"
-					: "等待登录界面或输入释放超时，本轮结束");
+					: "等待登录界面或输入释放超时，本轮结束", Result.STOPPED,
+					submitted ? "等待登录结果超时" + authenticationDetail() : "等待登录界面或输入释放超时");
 				return;
 			}
 			if (!submitted)
@@ -135,6 +160,7 @@ final class JagexCharacterLogin implements Runnable
 			if (!waitingLogged)
 			{
 				waitingLogged = true;
+				status = "等待登录界面及空闲输入";
 				emit("等待登录界面及空闲输入，目标世界 361");
 			}
 			return;
@@ -178,6 +204,7 @@ final class JagexCharacterLogin implements Runnable
 			return;
 		}
 		submitted = true;
+		status = "登录中";
 		deadline = clock.getAsLong() + LOGIN_TIMEOUT_MS;
 		emit("已提交登录，目标世界 361；等待实际结果");
 	}
@@ -193,9 +220,14 @@ final class JagexCharacterLogin implements Runnable
 			else if (state.playerName != null)
 			{
 				boolean matched = sameName(state.playerName, displayName);
+				if (!matched)
+				{
+					loginIndex = null;
+				}
 				finish(matched
 					? "登录成功，世界 361，角色名 = " + cleanName(displayName)
-					: "登录后角色与输入账号不一致，本轮结束", matched ? Result.SUCCESS : Result.STOPPED);
+					: "登录后角色与输入账号不一致，本轮结束", matched ? Result.SUCCESS : Result.STOPPED,
+					matched ? "正常" : "登录后角色与输入账号不一致");
 			}
 			return;
 		}
@@ -203,25 +235,28 @@ final class JagexCharacterLogin implements Runnable
 		if (status != null && status.isPresent() && status.getAsInt() != lastAuthenticationStatus)
 		{
 			lastAuthenticationStatus = status.getAsInt();
+			this.status = "等待登录结果" + authenticationDetail();
 			emit("认证接口返回 HTTP " + lastAuthenticationStatus + "：" + httpReason(lastAuthenticationStatus)
 				+ "；gameState=" + state.gameState + "，loginIndex=" + state.loginIndex);
 			if (lastAuthenticationStatus == 429)
 			{
-				finish("认证接口限流，停止本轮测试", Result.LOCKED_OUT);
+				finish("认证接口限流，停止本轮测试", Result.LOCKED_OUT, "登录限流" + authenticationDetail());
 				return;
 			}
 		}
 		Optional<LoginOutcome> failure = LoginLatch.get(displayName);
 		if (failure.isPresent())
 		{
-			finish(failureMessage(failure.get(), state), Result.FAILED);
+			finish(failureMessage(failure.get(), state),
+				failure.get() == LoginOutcome.LOCKED_OUT ? Result.LOCKED_OUT : Result.FAILED,
+				outcomeStatus(failure.get()));
 			return;
 		}
 		if (state.gameState == GameState.LOGIN_SCREEN && state.loginIndex == 9
 			&& LoginManager.completeExplicitLoginOnRetryScreen(displayName))
 		{
-			finish("登录失败：loginIndex=9" + authenticationDetail()
-				+ "，本账号结束，继续下一条", Result.FAILED);
+			finish("账号正常：loginIndex=9" + authenticationDetail()
+				+ "（按世界 361 总技能 2000 门槛规则），本账号结束，继续下一条", Result.NORMAL, "正常");
 			return;
 		}
 		LoginIndex index = LoginIndex.of(state.loginIndex);
@@ -231,8 +266,14 @@ final class JagexCharacterLogin implements Runnable
 			LoginOutcome outcome = state.gameState == GameState.LOGIN_SCREEN_AUTHENTICATOR
 				? LoginOutcome.AUTHENTICATOR_REQUIRED : index.outcome();
 			finish(failureMessage(outcome, state),
-				outcome == LoginOutcome.LOCKED_OUT ? Result.LOCKED_OUT : Result.FAILED);
+				outcome == LoginOutcome.LOCKED_OUT ? Result.LOCKED_OUT : Result.FAILED,
+				outcomeStatus(outcome));
 		}
+	}
+
+	private String outcomeStatus(LoginOutcome outcome)
+	{
+		return outcome == LoginOutcome.BANNED ? "封停" : outcomeReason(outcome) + authenticationDetail();
 	}
 
 	private String failureMessage(LoginOutcome outcome, Snapshot state)
@@ -268,7 +309,7 @@ final class JagexCharacterLogin implements Runnable
 			case SESSION_EXPIRED: return "登录会话失效";
 			case BAD_CREDENTIALS: return "登录凭据未通过验证";
 			case AUTHENTICATOR_REQUIRED: return "需要身份验证器";
-			case BANNED: return "客户端进入账号受限提示页";
+			case BANNED: return "封停";
 			case MEMBERS_WORLD: return "该角色不能进入会员世界";
 			case DISCONNECTED: return "登录连接断开";
 			case LOCKED_OUT: return "登录尝试过于频繁，正在冷却";
@@ -298,6 +339,12 @@ final class JagexCharacterLogin implements Runnable
 
 	private void finish(String message, Result outcome)
 	{
+		finish(message, outcome, message == null ? "已停止" : message);
+	}
+
+	private void finish(String message, Result outcome, String displayStatus)
+	{
+		status = displayStatus;
 		try
 		{
 			if (message != null)
