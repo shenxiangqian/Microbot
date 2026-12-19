@@ -32,6 +32,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,6 +43,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -79,7 +81,7 @@ public final class LoginManager {
 	private static Turn lastEnded;
 	private static long lastEndedAt;
 	static final long LATE_AUTH_ERROR_MS = 5_000;
-	private static final Pattern AUTH_ERROR = Pattern.compile("Login authentication error\\. Response code: (\\d+)");
+	private static final Pattern AUTH_ERROR = Pattern.compile("Login authentication error\\. Response code: (\\d{3})(?!\\d)");
 	private static final AtomicBoolean SAVED_PASSWORD_WARNED = new AtomicBoolean(false);
 	private static final AtomicBoolean LAUNCH_CREDENTIALS_WARNED = new AtomicBoolean(false);
 	private static final AtomicReference<Instant> LAST_LOGIN_ATTEMPT = new AtomicReference<>(null);
@@ -142,14 +144,23 @@ public final class LoginManager {
 	private static final class Turn {
 		final long token;
 		final String account;
+		final BooleanSupplier cancelled;
+		final int explicitWorld;
+		int authenticationStatus;
 		long startedAt; // the first Enter, which can already start a Jagex "Play Now" login
 		long submittedAt;
 		long onLoginScreenSince; // after Enter: when the client last came to rest on the login screen, 0 while it is elsewhere
 		ScheduledFuture<?> watch;
 
 		Turn(long token, String account) {
+			this(token, account, () -> false, 0);
+		}
+
+		Turn(long token, String account, BooleanSupplier cancelled, int explicitWorld) {
 			this.token = token;
 			this.account = account;
+			this.cancelled = cancelled;
+			this.explicitWorld = explicitWorld;
 		}
 	}
 
@@ -176,6 +187,41 @@ public final class LoginManager {
         // Every reader frees a turn the game never answered, so callers that only check (e.g. /login) cannot wait forever.
         releaseStaleTurn();
         return currentTurnToken() != 0;
+    }
+
+    /**
+     * Acknowledges screen 9 for this explicitly selected character without clicking Retry.
+     * Captures the turn before queueing so a late client-thread task cannot end a newer login.
+     */
+    public static boolean completeExplicitLoginOnRetryScreen(String account) {
+        Client client = Microbot.getClient();
+        if (client == null || account == null) {
+            return false;
+        }
+        final Turn expected;
+        synchronized (LOGIN_LOCK) {
+            expected = turn != null ? turn : lastEnded;
+            if (expected == null || expected.explicitWorld == 0 || expected.startedAt == 0
+                    || expected.token == lastLoggedInToken || !expected.account.equalsIgnoreCase(account)
+                    || expected.cancelled.getAsBoolean()) {
+                return false;
+            }
+        }
+        return Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            if (client.getGameState() != GameState.LOGIN_SCREEN || client.getLoginIndex() != 9) {
+                return false;
+            }
+            synchronized (LOGIN_LOCK) {
+                if (expected.cancelled.getAsBoolean() || expected.token == lastLoggedInToken) {
+                    return false;
+                }
+                if (owns(expected.token)) {
+                    endTurn();
+                    return true;
+                }
+                return turn == null && lastEnded == expected;
+            }
+        }).orElse(false);
     }
 
     /** The token of the login in progress, or 0 when no login holds the turn. */
@@ -359,6 +405,11 @@ public final class LoginManager {
             return;
         }
         String code = matcher.group(1);
+        int status = Integer.parseInt(code);
+        if (status < 100 || status > 599) {
+            return;
+        }
+        recordAuthenticationStatus(status);
         if (!code.equals("401")) {
             // Only 401 means the session expired; a 403 is a refusal a retry can get past.
             log.info("Jagex login error {} - not stopping automatic logins", code);
@@ -378,6 +429,34 @@ public final class LoginManager {
             } else if (previousMayOwnIt) {
                 LoginLatch.set(lastEnded.account, LoginOutcome.SESSION_EXPIRED);
             }
+        }
+    }
+
+    // The hook carries no request ID: use the same ownership window as the expired-session latch.
+    // Store only a number, never the original hook text or response body.
+    private static void recordAuthenticationStatus(int status) {
+        synchronized (LOGIN_LOCK) {
+            boolean previousMayOwnIt = lastEnded != null && lastEnded.token != lastLoggedInToken
+                    && nowMillis.getAsLong() - lastEndedAt <= LATE_AUTH_ERROR_MS;
+            if (turn != null && turn.startedAt != 0) {
+                if (!previousMayOwnIt || lastEnded.account.equalsIgnoreCase(turn.account)) {
+                    turn.authenticationStatus = status;
+                }
+            } else if (previousMayOwnIt) {
+                lastEnded.authenticationStatus = status;
+            }
+        }
+    }
+
+    /** Last HTTP authentication response for this account's current or most recent unsuccessful login. */
+    public static OptionalInt authenticationStatus(String account) {
+        if (account == null) {
+            return OptionalInt.empty();
+        }
+        synchronized (LOGIN_LOCK) {
+            Turn owner = turn != null && turn.account.equalsIgnoreCase(account) ? turn : lastEnded;
+            return owner != null && owner.token != lastLoggedInToken && owner.account.equalsIgnoreCase(account)
+                    && owner.authenticationStatus != 0 ? OptionalInt.of(owner.authenticationStatus) : OptionalInt.empty();
         }
     }
 
@@ -540,15 +619,47 @@ public final class LoginManager {
         return login(username, encryptedPassword, worldId, null);
     }
 
+    /**
+     * Submits an explicitly selected Jagex character without selecting credentials from a profile.
+     * Runs on a background thread, only from the login screen, and never falls back to another world.
+     * A true result means a login was submitted, not that the server accepted it.
+     */
+    public static boolean loginJagexAccount(String sessionId, String characterId, String displayName,
+            int worldId, BooleanSupplier cancelled) {
+        LAST_REFUSAL.remove();
+        Client client = Microbot.getClient();
+        if (client == null || client.isClientThread() || worldId <= 0 || cancelled == null
+                || sessionId == null || sessionId.isBlank() || characterId == null || characterId.isBlank()
+                || displayName == null || displayName.isBlank()) {
+            return refuse(Refusal.NOT_SUBMITTED);
+        }
+        // The client and gesture threads must also observe interruption of this request's worker.
+        Thread worker = Thread.currentThread();
+        BooleanSupplier stopped = () -> worker.isInterrupted() || cancelled.getAsBoolean();
+        if (!explicitLoginScreen(client, stopped, 0)) {
+            return refuse(Refusal.NOT_SUBMITTED);
+        }
+        return login(displayName, "", worldId, null,
+                new JagexCredentials(sessionId, characterId, displayName), stopped);
+    }
+
     // expectedProfileId: the profile that must still be active when the turn is claimed, or null for no check.
     private static boolean login(String username, String encryptedPassword, int worldId, Long expectedProfileId) {
+        return login(username, encryptedPassword, worldId, expectedProfileId, null, () -> false);
+    }
+
+    private static boolean login(String username, String encryptedPassword, int worldId, Long expectedProfileId,
+            JagexCredentials explicit, BooleanSupplier cancelled) {
         LAST_REFUSAL.remove();
         if (username == null || username.isBlank()) {
             log.warn("Cannot login without username");
             return refuse(Refusal.NOT_SUBMITTED);
         }
         releaseStaleTurn();
-        if (isLoggedIn()) {
+        if (explicit != null && !explicitLoginScreen(Microbot.getClient(), cancelled, 0)) {
+            return refuse(Refusal.NOT_SUBMITTED);
+        }
+        if (explicit == null && isLoggedIn()) {
             return true;
         }
         if (LoginLatch.get(username).isPresent()) {
@@ -604,22 +715,39 @@ public final class LoginManager {
             claimedAt = now;
             previousAttempt = lastAttempt;
             token = TURN_TOKENS.incrementAndGet();
-            turn = new Turn(token, username);
+            turn = new Turn(token, username, cancelled, explicit == null ? 0 : worldId);
         }
 
         boolean submitted = false;
         try {
             // Input is checked again before every click and key: the user can take the mouse at any point.
+            if (cancelled.getAsBoolean()) {
+                return refuse(Refusal.NOT_SUBMITTED);
+            }
             if (inputHeld()) {
                 return refuse(Refusal.INPUT_HELD);
             }
             handleDisconnectDialogs(client);
-            if (!trySetWorld(client, worldId)) {
+            if (!trySetWorld(client, worldId, explicit == null ? null : cancelled)) {
                 log.warn("Login aborted - could not select world {}", worldId);
                 return refuse(Refusal.NOT_SUBMITTED);
             }
-            boolean jagexAccount = selectAccount(client, username, encryptedPassword);
+            boolean jagexAccount;
+            if (explicit == null) {
+                jagexAccount = selectAccount(client, username, encryptedPassword);
+            } else {
+                if (!switchExplicitJagexAccount(client, explicit, worldId, cancelled)) {
+                    return refuse(Refusal.NOT_SUBMITTED);
+                }
+                jagexAccount = true;
+            }
+            if (explicit != null && !explicitLoginScreen(client, cancelled, worldId)) {
+                return refuse(Refusal.NOT_SUBMITTED);
+            }
             synchronized (LOGIN_LOCK) {
+                if (cancelled.getAsBoolean()) {
+                    return refuse(Refusal.NOT_SUBMITTED);
+                }
                 if (inputHeld()) {
                     return refuse(Refusal.INPUT_HELD);
                 }
@@ -630,6 +758,23 @@ public final class LoginManager {
                 turn.startedAt = nowMillis.getAsLong();
             }
             triggerLoginScreen();
+            if (explicit != null && !explicitLoginScreen(client, cancelled, worldId)) {
+                // The first Enter can already have started the login. Do not free an in-flight turn.
+                boolean connecting = Microbot.getClientThread().runOnClientThreadOptional(
+                        () -> client.getGameState() != GameState.LOGIN_SCREEN).orElse(true);
+                synchronized (LOGIN_LOCK) {
+                    // The game may answer during triggerLoginScreen's wait and already end this turn.
+                    if (lastLoggedInToken == token || (lastEnded != null && lastEnded.token == token)) {
+                        return true;
+                    }
+                    if (owns(token) && connecting) {
+                        markSubmitted(turn);
+                        submitted = true;
+                        return true;
+                    }
+                }
+                return refuse(Refusal.NOT_SUBMITTED);
+            }
             // Checked again before the fields are written: the user can take the mouse during the first Enter.
             boolean heldBeforeCredentials = inputHeld();
             if (!jagexAccount && !heldBeforeCredentials) {
@@ -639,6 +784,9 @@ public final class LoginManager {
                 // Only the game's answer (a login or the authenticator) ends the turn after the first Enter: that Enter submitted the login.
                 if (!owns(token)) {
                     return true;
+                }
+                if (cancelled.getAsBoolean()) {
+                    return refuse(Refusal.NOT_SUBMITTED);
                 }
                 // Rs2Keyboard drops keys while input is held, so Enter would never reach the game.
                 if (heldBeforeCredentials || inputHeld()) {
@@ -666,7 +814,12 @@ public final class LoginManager {
             }
             return true;
         } catch (Exception ex) {
-            log.error("Error during login attempt", ex);
+            if (explicit == null) {
+                log.error("Error during login attempt", ex);
+            } else {
+                // A backend exception can include credentials; explicit callers receive only the refusal.
+                log.warn("Explicit Jagex login could not be submitted");
+            }
             // Enter was already pressed: the game's answer (which may already have ended the turn) decides, so don't report it as unsent.
             if (submitted) {
                 return true;
@@ -736,13 +889,48 @@ public final class LoginManager {
     }
 
     private static boolean trySetWorld(Client client, int worldId) {
+        return trySetWorld(client, worldId, null);
+    }
+
+    private static boolean trySetWorld(Client client, int worldId, BooleanSupplier cancelled) {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return false;
+        }
         if (worldId <= 0 || isOnWorld(client, worldId)) {
             return true;
         }
-        if (!setWorld(worldId)) {
+        if (!(cancelled == null ? setWorld(worldId) : setWorld(worldId, cancelled))) {
             return false;
         }
-        return isOnWorld(client, worldId) || sleepUntil(() -> isOnWorld(client, worldId), WORLD_CHANGE_TIMEOUT_MS);
+        boolean selected = isOnWorld(client, worldId) || sleepUntil(() -> isOnWorld(client, worldId)
+                || (cancelled != null && cancelled.getAsBoolean()), WORLD_CHANGE_TIMEOUT_MS);
+        return selected && (cancelled == null || !cancelled.getAsBoolean()) && isOnWorld(client, worldId);
+    }
+
+    private static boolean explicitLoginScreen(Client client, BooleanSupplier cancelled, int worldId) {
+        if (client == null || cancelled.getAsBoolean()) {
+            return false;
+        }
+        return Microbot.getClientThread().runOnClientThreadOptional(() -> !cancelled.getAsBoolean()
+                && client.getGameState() == GameState.LOGIN_SCREEN
+                && (worldId <= 0 || client.getWorld() == worldId)).orElse(false);
+    }
+
+    private static boolean switchExplicitJagexAccount(Client client, JagexCredentials credentials,
+            int worldId, BooleanSupplier cancelled) {
+        return Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            if (cancelled.getAsBoolean() || client.getGameState() != GameState.LOGIN_SCREEN
+                    || client.getWorld() != worldId) {
+                return false;
+            }
+            try {
+                client.switchJagexAccount(credentials.getSessionId(), credentials.getCharacterId(), credentials.getDisplayName());
+                JagexAuthService.noteAccountSwitch(credentials.getCharacterId());
+                return true;
+            } catch (RuntimeException ex) {
+                return false;
+            }
+        }).orElse(false);
     }
 
     private static boolean isOnWorld(Client client, int worldId) {
@@ -887,10 +1075,16 @@ public final class LoginManager {
 
     // Stops once the game has answered: the turn may already belong to the next login.
     private static void submitLogin(Client client, long token) {
+        if (!explicitInputAllowed(client, token)) {
+            return;
+        }
         Rs2Keyboard.keyPress(KeyEvent.VK_ENTER);
         sleep(300);
         // Not atomic with the press: holding LOGIN_LOCK across a key press could deadlock with the client thread; the throttle covers the gap.
         if (currentTurnToken() != token) {
+            return;
+        }
+        if (!explicitInputAllowed(client, token)) {
             return;
         }
         Rs2Keyboard.keyPress(KeyEvent.VK_ENTER);
@@ -923,7 +1117,25 @@ public final class LoginManager {
 
     // Caller holds LOGIN_LOCK. Only field reads: the gesture thread asks it too.
     private static boolean playNowWanted(Client client, long token) {
-        return owns(token) && playNowClickedFor != token && !inputHeld() && client.getLoginIndex() == 10;
+        return owns(token) && !turn.cancelled.getAsBoolean()
+                && (turn.explicitWorld == 0 || client.getWorld() == turn.explicitWorld)
+                && playNowClickedFor != token && !inputHeld() && client.getLoginIndex() == 10;
+    }
+
+    private static boolean explicitInputAllowed(Client client, long token) {
+        Turn owner;
+        synchronized (LOGIN_LOCK) {
+            if (!owns(token)) {
+                return false;
+            }
+            owner = turn;
+        }
+        if (owner.explicitWorld == 0) {
+            return true;
+        }
+        return Microbot.getClientThread().runOnClientThreadOptional(() -> !owner.cancelled.getAsBoolean()
+                && client.getGameState() == GameState.LOGIN_SCREEN && client.getWorld() == owner.explicitWorld
+                && client.getLoginIndex() != 9).orElse(false);
     }
 
     // Asked on the gesture thread right before the press: the one place a Play Now press is spent.
@@ -968,7 +1180,7 @@ public final class LoginManager {
     }
 
     private static void handleBlockingDialogs(Client client, long token) {
-        if (client == null) {
+        if (client == null || !explicitInputAllowed(client, token)) {
             return;
         }
         int loginIndex = client.getLoginIndex();
@@ -978,6 +1190,11 @@ public final class LoginManager {
         if (loginIndex == 10) {
             clickPlayNow(client, token);
         } else if (loginIndex == 9) {
+            synchronized (LOGIN_LOCK) {
+                if (owns(token) && turn.explicitWorld != 0) {
+                    return; // The explicit batch records this screen and moves on; do not retry this account.
+                }
+            }
             Microbot.getMouse().click(365 + startingWidth, 300);
         }
     }
@@ -1153,6 +1370,10 @@ public final class LoginManager {
     }
 
     public static boolean setWorld(int worldNumber) {
+        return setWorld(worldNumber, () -> false);
+    }
+
+    private static boolean setWorld(int worldNumber, BooleanSupplier cancelled) {
         try {
             if (Microbot.getWorldService() == null || Microbot.getClient() == null) {
                 log.warn("Cannot change world - client or world service unavailable");
@@ -1175,7 +1396,7 @@ public final class LoginManager {
                 return false;
             }
             boolean changed = Microbot.getClientThread()
-                    .runOnClientThreadOptional(() -> changeWorld(Microbot.getClient(), world))
+                    .runOnClientThreadOptional(() -> !cancelled.getAsBoolean() && changeWorld(Microbot.getClient(), world))
                     .orElse(false);
             if (!changed) {
                 log.warn("Failed to change to world {}", worldNumber);

@@ -90,7 +90,7 @@ RuneLite 客户端完成初始化并返回
 
 调用顺序不能随意交换。Jagex 参数必须先移除，避免进入通用参数解析。自定义引导器只记录启动参数数量，不记录参数原文或 JVM 参数。Jagex 角色切换必须在 `MicrobotBootstrap.start()` 返回后进行，因为此时 Guice Injector、客户端线程和 Jagex 认证服务才可用。
 
-托盘关闭和 `--disable-sounds` 的 Windows 进程级静音仍在调用引导器前应用。启动策略不新增用户开关；已有 `--sessionfile` 会被明确替换，`--` 分隔符及后续文本保留。这里处理的 RuneLite 账号会话与 Jagex 游戏登录的 `--session-id` 无关，默认 `.runelite/session` 文件保持不动、不读取，其他本地配置和本地 JAR 继续使用原位置。
+调用引导器前，启动器关闭托盘图标，并在指定 `--disable-sounds` 时尝试启用 Windows 进程级静音。启动策略不新增用户开关；已有 `--sessionfile` 会被明确替换，`--` 分隔符及后续文本保留。这里处理的 RuneLite 账号会话与 Jagex 游戏登录的 `--session-id` 无关，默认 `.runelite/session` 文件保持不动、不读取，其他本地配置和本地 JAR 继续使用原位置。
 
 成功启动后，本次临时 session 目录保留整个进程，手动登录 RuneLite 账号只写入该临时文件；启动失败或进程正常退出时清理本次私有文件。`DeferredMicrobotPluginManager` 仅在启动范围内跳过 `init()`，之后 Plugin Hub 手动刷新仍可联网。完整边界见 [外部脚本启动流程中的启动在线策略](EXTERNAL_PLUGIN_STARTUP_ZH.md#启动阶段的在线工作策略)。这不关闭全部联网，也不保证特定 CPU 降幅。
 
@@ -350,7 +350,7 @@ Low Detail 使用无值开关：
 
 `DisableSoundsLaunchControl` 在 RuneLite 初始化前启动 Windows Core Audio 进程静音，
 覆盖当前 JVM 的游戏声音、RuneLite 通知声音及直接使用 Java/系统音频接口的插件声音。
-默认音频会话先创建并设为静音，再允许客户端继续启动。
+音频设备正常时，控制器在客户端启动前创建默认音频会话并将其静音。
 
 该功能只关闭声音，不关闭桌面通知、弹窗或其他可视提醒；不会持久修改游戏音量或
 RuneLite 通知配置。具体实现见本文的“Windows 进程级静音”小节。
@@ -360,7 +360,7 @@ RuneLite 通知配置。具体实现见本文的“Windows 进程级静音”小
 - 当前仅支持 Windows，静音作用于当前 JVM 进程，不影响其他客户端或系统音量。
 - 不修改 `RuneLite.java`，不再注册声音事件拦截器，也不把游戏内三类音量归零。
 - 静音属于当前进程的运行控制，需要每次启动继续传入 `--disable-sounds`。
-- 如果启动前静音初始化失败，停止客户端启动并报告错误。
+- 启动器最多等待首次静音初始化 3 秒。设备或音频服务不可用时，客户端立即继续启动，控制器在后台重试。静音生效前可能短暂出声。
 
 ## 十、源码和测试文件清单
 
@@ -389,7 +389,7 @@ runelite-client/src/main/java/net/runelite/client/launcher/WindowsProcessAudioMu
 - `CpuLimitLaunchControl`：尽早应用限额并持有控制器到 JVM 退出。
 - `WindowsProcessCpuLimitController`：创建独立匿名 Windows Job，核验 CPU 硬限额后绑定当前进程。
 - `DisableSoundsLaunchArguments`：解析并移除无值的 `--disable-sounds` 开关。
-- `DisableSoundsLaunchControl`：根据参数启动并持有 Windows 进程静音控制器。
+- `DisableSoundsLaunchControl`：根据参数启动并持有 Windows 进程静音控制器，处理控制器启动失败。
 - `FpsLaunchArguments`：解析并移除 `--fps`，校验 `1–360` 的动态数值。
 - `FpsLaunchControl`：持久写入 FPS Control 配置，并在 EDT 上启用和启动插件。
 - `JagexLaunchArguments`：只负责 Jagex 参数解析、组合校验和生成过滤后的参数副本；`toString()` 不输出 session 或角色名。
@@ -398,7 +398,7 @@ runelite-client/src/main/java/net/runelite/client/launcher/WindowsProcessAudioMu
 - `LowDetailLaunchControl`：持久启用低细节和下层隐藏，并在 EDT 上启动 `LowMemoryPlugin`。
 - `ScriptLaunchArguments`：解析并移除 `--script`，保留脚本名称的原始大小写。
 - `ScriptLaunchControl`：把一次性脚本启动请求交给默认启用的 Minimal Microbot Toolbar。
-- `WindowsProcessAudioMuteController`：在启动前创建静音会话，维护当前进程后续音频会话的静音。
+- `WindowsProcessAudioMuteController`：尝试在启动前创建静音会话，处理后台重试并维护当前进程后续音频会话的静音。
 
 ### 10.2 新增测试
 
@@ -422,6 +422,7 @@ runelite-client/src/test/java/net/runelite/client/launcher/ScriptLaunchControlTe
 - 带认证和不带认证的 SOCKS5 参数转换。
 - Disable Sounds 开关过滤、重复和带值形式校验。
 - 未启用静音参数时不初始化 Windows 音频接口。
+- 音频设备缺失、首次初始化超时、退避重试、恢复后再次断开、关闭时中断等待，以及原生错误时继续启动。
 - 音频会话通知与缓存的去重、条件静音、失效/停止释放、迟到回调和本地 COM 回调表。
 - 代理用户名、密码中特殊字符的百分号编码。
 - IPv4/主机、端口、代理类型、参数缺失、重复和混用校验。
@@ -567,7 +568,7 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 - 代理密码经过 user-info 百分号编码。
 - `--fps` 仍通过 FPS Control 插件实现，并在 EDT 上启用插件。
 - FPS 启动值仍写入全局和未聚焦目标，且持久保存。
-- `--disable-sounds` 仍在 RuneLite 启动前应用当前进程静音，不修改游戏音量或通知配置。
+- `--disable-sounds` 在 RuneLite 启动前尝试静音当前进程，游戏音量和通知配置由原有设置控制。
 - 静音控制器不会修改其他进程的音频会话，停止时正确释放监听和 COM 引用。
 - `--low-detail` 同时强制 `lowmemory.lowDetail=true` 和 `hideLowerPlanes=true`。
 - Low Detail 插件仍在 EDT 上启动，客户端内存模式仍由原插件通过客户端线程修改。
@@ -588,23 +589,29 @@ runelite-client/src/main/java/net/runelite/client/plugins/microbot/minimaltoolba
 实现位置：
 
 - `MicrobotLauncher` 在调用 `MicrobotBootstrap.start(...)` 前启动进程音频静音。
-- `DisableSoundsLaunchControl` 只负责按启动参数启动并持有控制器。
+- `DisableSoundsLaunchControl` 按启动参数启动并持有控制器，静音初始化失败时允许客户端继续启动。
 - `WindowsProcessAudioMuteController` 使用项目已有的 JNA 调用 Windows Core Audio。
 - 控制器先创建并静音当前 JVM 的默认音频会话，再注册新音频会话通知。
   通知到达时按进程 ID 筛选，只缓存并静音属于当前 JVM 的会话。
 - 已缓存的会话读取当前静音状态，只有被取消静音时才再次调用 `SetMute(true)`；
   不再每 50 毫秒枚举默认设备的所有进程音频会话、无条件重复写入静音。
 - 新会话通知可用时，全量会话枚举降低为每 10 秒一次的补充检查；通知注册失败时
-  回退原 50 毫秒发现周期，保留兼容行为。默认会话始终在客户端初始化前先行静音。
+  回退原 50 毫秒发现周期。这个周期只用于已连接设备上的会话发现。
 - 会话失效时释放缓存引用；停止时解除通知、释放 COM 引用并终止后台控制循环。
 - 整个实现不修改 `RuneLite.java`，也不再修改游戏音量配置、RuneLite 通知配置或消费声音事件。
 
 行为说明：
 
 - 该参数目前仅支持 Windows。
-- 静音在 RuneLite 初始化前完成，因此覆盖 Splash、配置加载、游戏加载以及客户端运行阶段。
+- 首次初始化及时成功时，静音覆盖 Splash、配置加载、游戏加载以及客户端运行阶段。
 - 只静音当前客户端进程，不影响系统和其他应用。
-- 如果显式传入 `--disable-sounds` 但 Windows Core Audio 初始化失败，启动器会停止启动，避免客户端在未静音状态下继续运行。
+
+### 静音初始化失败与恢复
+
+- 启动器最多等待首次初始化 3 秒。默认播放设备或 Windows 音频服务不可用时，启动器收到失败结果后立即继续启动。等待超时后，原工作线程继续处理尚未完成的初始化。
+- 遇到可恢复的失败时，工作线程释放本次申请的音频资源，依次等待 5、15、30、60 秒后重试。持续失败时每 60 秒重试一次。成功后重新静音当前进程并恢复音频会话监听。设备恢复到静音生效之间可能短暂出声。
+- 每轮连续失败只记录一次警告，有 Windows 返回码时附带十六进制 `HRESULT`。静音恢复后记录一条 `INFO`。
+- JNA 加载失败或发生原生内存访问错误时，控制器停止本次进程的静音尝试，客户端继续运行，此时可能有声音。
 
 ## 固定关闭系统托盘图标
 

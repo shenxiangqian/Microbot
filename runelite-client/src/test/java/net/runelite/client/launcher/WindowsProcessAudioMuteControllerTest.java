@@ -1,12 +1,19 @@
 package net.runelite.client.launcher;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
 import com.sun.jna.platform.win32.COM.Unknown;
 import com.sun.jna.platform.win32.Guid.IID;
 import com.sun.jna.platform.win32.Guid.REFIID;
+import com.sun.jna.platform.win32.WinNT.HRESULT;
 import com.sun.jna.ptr.PointerByReference;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -15,20 +22,181 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.runelite.client.launcher.WindowsProcessAudioMuteController.AudioException;
 import net.runelite.client.launcher.WindowsProcessAudioMuteController.ProcessSession;
 import net.runelite.client.launcher.WindowsProcessAudioMuteController.SessionCache;
 import net.runelite.client.launcher.WindowsProcessAudioMuteController.SessionCreatedCallback;
 import net.runelite.client.launcher.WindowsProcessAudioMuteController.SessionNotification;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 /** Uses fake sessions and a local callback vtable; never initializes Core Audio or changes the system mixer. */
 public class WindowsProcessAudioMuteControllerTest
 {
+	@Test
+	public void missingEndpointReleasesStartupAndBacksOffUntilRecovery() throws Exception
+	{
+		CountDownLatch retryAllowed = new CountDownLatch(1);
+		CountDownLatch recovered = new CountDownLatch(1);
+		AtomicInteger attempts = new AtomicInteger();
+		List<Long> delays = new ArrayList<>();
+		Logger logger = (Logger) LoggerFactory.getLogger(WindowsProcessAudioMuteController.class);
+		ListAppender<ILoggingEvent> events = new ListAppender<>();
+		events.start();
+		logger.addAppender(events);
+		try (WindowsProcessAudioMuteController controller = new WindowsProcessAudioMuteController())
+		{
+			controller.startWorker(ready ->
+			{
+				if (attempts.incrementAndGet() <= 5)
+				{
+					throw new AudioException("Default endpoint unavailable", new HRESULT(0x80070490));
+				}
+				ready.run();
+				recovered.countDown();
+			}, seconds ->
+			{
+				delays.add(seconds);
+				retryAllowed.await();
+			}, 5000);
+			assertEquals(1, attempts.get());
+			retryAllowed.countDown();
+			assertTrue(recovered.await(5, TimeUnit.SECONDS));
+			assertEquals(List.of(5L, 15L, 30L, 60L, 60L), delays);
+			assertEquals(2, events.list.size());
+			assertEquals(Level.WARN, events.list.get(0).getLevel());
+			assertTrue(events.list.get(0).getFormattedMessage().contains("HRESULT=0x80070490"));
+			assertNull(events.list.get(0).getThrowableProxy());
+			assertEquals(Level.INFO, events.list.get(1).getLevel());
+		}
+		finally
+		{
+			logger.detachAppender(events);
+			events.stop();
+		}
+	}
+
+	@Test
+	public void startupTimeoutKeepsTheSameAttemptAlive() throws Exception
+	{
+		CountDownLatch completeInitialization = new CountDownLatch(1);
+		CountDownLatch muted = new CountDownLatch(1);
+		AtomicInteger attempts = new AtomicInteger();
+		try (WindowsProcessAudioMuteController controller = new WindowsProcessAudioMuteController())
+		{
+			controller.startWorker(ready ->
+			{
+				attempts.incrementAndGet();
+				await(completeInitialization);
+				ready.run();
+				muted.countDown();
+			}, TimeUnit.SECONDS::sleep, 0);
+			completeInitialization.countDown();
+			assertTrue(muted.await(5, TimeUnit.SECONDS));
+			assertEquals(1, attempts.get());
+		}
+	}
+
+	@Test
+	public void delayedEndpointFailureReportsOneWarningWithItsErrorCode() throws Exception
+	{
+		CountDownLatch failFirstAttempt = new CountDownLatch(1);
+		CountDownLatch recovered = new CountDownLatch(1);
+		AtomicInteger attempts = new AtomicInteger();
+		Logger logger = (Logger) LoggerFactory.getLogger(WindowsProcessAudioMuteController.class);
+		ListAppender<ILoggingEvent> events = new ListAppender<>();
+		events.start();
+		logger.addAppender(events);
+		try (WindowsProcessAudioMuteController controller = new WindowsProcessAudioMuteController())
+		{
+			controller.startWorker(ready ->
+			{
+				if (attempts.incrementAndGet() == 1)
+				{
+					await(failFirstAttempt);
+					throw new AudioException("Default endpoint unavailable", new HRESULT(0x80070490));
+				}
+				ready.run();
+				recovered.countDown();
+			}, seconds -> { }, 0);
+			failFirstAttempt.countDown();
+			assertTrue(recovered.await(5, TimeUnit.SECONDS));
+			assertEquals(1, events.list.stream().filter(event -> event.getLevel() == Level.WARN).count());
+			assertTrue(events.list.stream().anyMatch(event -> event.getLevel() == Level.WARN
+				&& event.getFormattedMessage().contains("HRESULT=0x80070490")));
+		}
+		finally
+		{
+			logger.detachAppender(events);
+			events.stop();
+		}
+	}
+
+	@Test
+	public void recoveryResetsTheDelayAndCloseInterruptsTheNextRetry() throws Exception
+	{
+		CountDownLatch waiting = new CountDownLatch(1);
+		CountDownLatch interrupted = new CountDownLatch(1);
+		List<Long> delays = new ArrayList<>();
+		AtomicInteger attempts = new AtomicInteger();
+		try (WindowsProcessAudioMuteController controller = new WindowsProcessAudioMuteController())
+		{
+			controller.startWorker(ready ->
+			{
+				if (attempts.incrementAndGet() == 3)
+				{
+					ready.run();
+				}
+				throw new AudioException("Audio service unavailable", new HRESULT(0x88890010));
+			}, seconds ->
+			{
+				delays.add(seconds);
+				if (delays.size() == 3)
+				{
+					waiting.countDown();
+					try
+					{
+						new CountDownLatch(1).await();
+					}
+					finally
+					{
+						interrupted.countDown();
+					}
+				}
+			}, 5000);
+			assertTrue(waiting.await(5, TimeUnit.SECONDS));
+		}
+		assertTrue(interrupted.await(1, TimeUnit.SECONDS));
+		assertEquals(List.of(5L, 15L, 5L), delays);
+		assertEquals(3, attempts.get());
+	}
+
+	@Test
+	public void nativeAccessAndLinkageFailuresStopWithoutRetrying()
+	{
+		for (Error failure : List.of(new Error("Invalid memory access"), new UnsatisfiedLinkError("JNA unavailable")))
+		{
+			AtomicInteger attempts = new AtomicInteger();
+			AtomicInteger retries = new AtomicInteger();
+			try (WindowsProcessAudioMuteController controller = new WindowsProcessAudioMuteController())
+			{
+				controller.startWorker(ready ->
+				{
+					attempts.incrementAndGet();
+					throw failure;
+				}, seconds -> retries.incrementAndGet(), 5000);
+			}
+			assertEquals(1, attempts.get());
+			assertEquals(0, retries.get());
+		}
+	}
+
 	@Test
 	public void alreadyMutedSessionsAreNotWrittenAgainAndAnUnmuteIsCorrected()
 	{

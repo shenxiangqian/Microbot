@@ -38,7 +38,8 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 	private static final int CLSCTX_INPROC_SERVER = 1;
 	private static final int E_RENDER = 0;
 	private static final int E_MULTIMEDIA = 1;
-	private static final long START_TIMEOUT_SECONDS = 3L;
+	private static final long START_TIMEOUT_MILLIS = 3000L;
+	private static final long[] RETRY_DELAYS_SECONDS = {5, 15, 30, 60};
 	private static final long SESSION_POLL_INTERVAL_MILLIS = 50L;
 	private static final long SESSION_RESCAN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
 	private static final long CLOSE_TIMEOUT_MILLIS = 1000L;
@@ -58,15 +59,11 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		new IID("{641DD20B-4D41-49CC-ABA3-174B9477BB08}");
 
 	private final AtomicBoolean running = new AtomicBoolean();
-	private final CountDownLatch initialized = new CountDownLatch(1);
+	private final CountDownLatch startupReleased = new CountDownLatch(1);
 	private final CountDownLatch stopped = new CountDownLatch(1);
 	private final NativeAudioFailure nativeFailure = new NativeAudioFailure();
-	private volatile Throwable initializationFailure;
+	private int retryIndex;
 	private Thread worker;
-
-	private WindowsProcessAudioMuteController()
-	{
-	}
 
 	static WindowsProcessAudioMuteController start()
 	{
@@ -76,50 +73,129 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 
 		WindowsProcessAudioMuteController controller = new WindowsProcessAudioMuteController();
-		controller.startWorker();
+		controller.startWorker(controller::monitorSessions, TimeUnit.SECONDS::sleep, START_TIMEOUT_MILLIS);
+		try
+		{
+			Runtime.getRuntime().addShutdownHook(
+				new Thread(controller::close, "microbot-process-audio-mute-shutdown"));
+		}
+		catch (RuntimeException ex)
+		{
+			controller.close();
+			throw ex;
+		}
 		return controller;
 	}
 
-	private void startWorker()
+	@FunctionalInterface
+	interface AudioMonitor
+	{
+		void monitor(Runnable onReady);
+	}
+
+	@FunctionalInterface
+	interface RetryDelay
+	{
+		void await(long seconds) throws InterruptedException;
+	}
+
+	void startWorker(AudioMonitor monitor, RetryDelay delay, long timeoutMillis)
 	{
 		running.set(true);
-		worker = new Thread(this::run, "microbot-process-audio-mute");
+		worker = new Thread(() -> run(monitor, delay), "microbot-process-audio-mute");
 		worker.setDaemon(true);
 		worker.start();
 
 		try
 		{
-			if (!initialized.await(START_TIMEOUT_SECONDS, TimeUnit.SECONDS))
+			if (!startupReleased.await(timeoutMillis, TimeUnit.MILLISECONDS))
 			{
-				close();
-				throw new IllegalStateException("Timed out while enabling process audio mute");
+				releaseAfterTimeout();
 			}
 		}
 		catch (InterruptedException ex)
 		{
-			close();
 			Thread.currentThread().interrupt();
-			throw new IllegalStateException("Interrupted while enabling process audio mute", ex);
 		}
-
-		if (initializationFailure != null)
-		{
-			close();
-			if (initializationFailure instanceof NativeAudioInitializationException)
-			{
-				throw (NativeAudioInitializationException) initializationFailure;
-			}
-			throw new IllegalStateException("Unable to enable process audio mute", initializationFailure);
-		}
-
-		Runtime.getRuntime().addShutdownHook(
-			new Thread(this::close, "microbot-process-audio-mute-shutdown"));
 	}
 
-	private void run()
+	private synchronized void releaseAfterTimeout()
+	{
+		if (startupReleased.getCount() != 0)
+		{
+			log.info("Windows process audio mute is still initializing in the background. Audio may be audible.");
+			startupReleased.countDown();
+		}
+	}
+
+	private synchronized void muteReady()
+	{
+		if (startupReleased.getCount() == 0 && running.get())
+		{
+			log.info("Windows process audio mute is now active.");
+		}
+		retryIndex = 0;
+		startupReleased.countDown();
+	}
+
+	private void run(AudioMonitor monitor, RetryDelay delay)
+	{
+		try
+		{
+			while (running.get() && !nativeFailure.hasFailed())
+			{
+				try
+				{
+					monitor.monitor(this::muteReady);
+					return;
+				}
+				catch (AudioException ex)
+				{
+					// The previous attempt has released its COM references on this same worker.
+					if (!running.get() || nativeFailure.hasFailed())
+					{
+						return;
+					}
+					if (retryIndex == 0)
+					{
+						startupReleased.countDown();
+						log.warn("Windows process audio mute unavailable ({}). Retrying in the background.", ex.getMessage());
+					}
+					long seconds = RETRY_DELAYS_SECONDS[retryIndex];
+					retryIndex = Math.min(retryIndex + 1, RETRY_DELAYS_SECONDS.length - 1);
+					delay.await(seconds);
+				}
+			}
+		}
+		catch (InterruptedException ex)
+		{
+			Thread.currentThread().interrupt();
+		}
+		catch (RuntimeException | LinkageError failure)
+		{
+			if (running.get())
+			{
+				log.warn("Windows process audio mute stopped ({}).", failure.getClass().getSimpleName());
+			}
+		}
+		catch (Error failure)
+		{
+			if (!nativeFailure.recordIfNativeFailure(failure))
+			{
+				throw failure;
+			}
+		}
+		finally
+		{
+			running.set(false);
+			startupReleased.countDown();
+			stopped.countDown();
+		}
+	}
+
+	private void monitorSessions(Runnable onReady)
 	{
 		boolean comInitialized = false;
-		boolean startupCompleted = false;
 		AudioSessionManager2 sessionManager = null;
 		SimpleAudioVolume defaultVolume = null;
 		SessionNotification notification = null;
@@ -134,6 +210,10 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 
 			sessionManager = createSessionManager(nativeFailure);
 			nativeFailure.throwIfFailed();
+			if (!running.get())
+			{
+				return;
+			}
 			defaultVolume = createAndMuteDefaultSession(sessionManager, nativeFailure);
 			nativeFailure.throwIfFailed();
 			int processId = Kernel32.INSTANCE.GetCurrentProcessId();
@@ -145,12 +225,10 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				log.debug("Windows audio session notifications unavailable; using process session polling");
 			}
 			// GetCount also starts delivery of session notifications. Scan after registering to close the discovery race.
-			boolean enumerated = cacheProcessSessions(sessionManager, processId, sessions, nativeFailure);
-			boolean notificationsReady = notificationRegistered && enumerated;
+			cacheProcessSessions(sessionManager, processId, sessions, nativeFailure);
 			nativeFailure.throwIfFailed();
 
-			startupCompleted = true;
-			initialized.countDown();
+			onReady.run();
 
 			long nextRescan = System.nanoTime() + SESSION_RESCAN_INTERVAL_NANOS;
 			while (running.get())
@@ -158,10 +236,9 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 				nativeFailure.throwIfFailed();
 				notification.drainInto(sessions);
 				long now = System.nanoTime();
-				if (!notificationsReady || notification.takeRescanRequest() || now - nextRescan >= 0)
+				if (!notificationRegistered || notification.takeRescanRequest() || now - nextRescan >= 0)
 				{
-					enumerated = cacheProcessSessions(sessionManager, processId, sessions, nativeFailure);
-					notificationsReady = notificationRegistered && enumerated;
+					cacheProcessSessions(sessionManager, processId, sessions, nativeFailure);
 					nextRescan = now + SESSION_RESCAN_INTERVAL_NANOS;
 				}
 				// Most processes own just one or two sessions. Already-muted sessions perform no SetMute call.
@@ -171,54 +248,14 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 		catch (Error failure)
 		{
-			if (failure instanceof LinkageError)
-			{
-				if (!startupCompleted)
-				{
-					initializationFailure = failure;
-				}
-				else if (running.get())
-				{
-					log.warn("Windows process audio mute stopped unexpectedly", failure);
-				}
-			}
-			else if (!nativeFailure.recordIfNativeFailure(failure))
-			{
-				if (!startupCompleted)
-				{
-					initializationFailure = failure;
-				}
-				throw failure;
-			}
-		}
-		catch (RuntimeException ex)
-		{
-			if (!startupCompleted)
-			{
-				initializationFailure = ex;
-			}
-			else if (running.get())
-			{
-				log.warn("Windows process audio mute stopped unexpectedly", ex);
-			}
+			// Stop native callbacks from acquiring sessions before we release the COM references.
+			nativeFailure.recordIfNativeFailure(failure);
+			throw failure;
 		}
 		finally
 		{
-			running.set(false);
-			try
-			{
-				cleanupAudioResources(sessionManager, defaultVolume, notification, notificationRegistered,
-					sessions, comInitialized);
-			}
-			finally
-			{
-				if (!startupCompleted && nativeFailure.hasFailed())
-				{
-					initializationFailure = new NativeAudioInitializationException();
-				}
-				initialized.countDown();
-				stopped.countDown();
-			}
+			cleanupAudioResources(sessionManager, defaultVolume, notification, notificationRegistered,
+				sessions, comInitialized);
 		}
 	}
 
@@ -314,23 +351,17 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 	}
 
-	private static boolean cacheProcessSessions(AudioSessionManager2 sessionManager, int processId,
+	private static void cacheProcessSessions(AudioSessionManager2 sessionManager, int processId,
 		SessionCache cache, NativeAudioFailure nativeFailure)
 	{
 		PointerByReference sessionsReference = new PointerByReference();
-		if (failed(sessionManager.getSessionEnumerator(sessionsReference)))
-		{
-			return false;
-		}
+		requireSuccess(sessionManager.getSessionEnumerator(sessionsReference), "Unable to enumerate Windows audio sessions");
 
 		AudioSessionEnumerator sessions = new AudioSessionEnumerator(sessionsReference.getValue());
 		try
 		{
 			IntByReference countReference = new IntByReference();
-			if (failed(sessions.getCount(countReference)))
-			{
-				return false;
-			}
+			requireSuccess(sessions.getCount(countReference), "Unable to read the Windows audio session count");
 
 			for (int index = 0; index < countReference.getValue(); index++)
 			{
@@ -349,7 +380,6 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 					}
 				}
 			}
-			return true;
 		}
 		finally
 		{
@@ -469,11 +499,11 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 		}
 	}
 
-	private static final class NativeAudioInitializationException extends RuntimeException
+	static final class AudioException extends IllegalStateException
 	{
-		private NativeAudioInitializationException()
+		AudioException(String message, HRESULT result)
 		{
-			super("Unable to enable process audio mute after a native audio access failure", null, false, false);
+			super(result == null ? message : message + String.format(" HRESULT=0x%08X", result.intValue()));
 		}
 	}
 
@@ -872,7 +902,7 @@ final class WindowsProcessAudioMuteController implements AutoCloseable
 	{
 		if (failed(result))
 		{
-			throw new IllegalStateException(message);
+			throw new AudioException(message, result);
 		}
 	}
 
