@@ -7,6 +7,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import net.runelite.client.launcher.AccountsRootLaunchArguments;
+import net.runelite.client.launcher.AccountsRootLaunchControl;
 import net.runelite.client.launcher.CpuLimitLaunchArguments;
 import net.runelite.client.launcher.CpuLimitLaunchControl;
 import net.runelite.client.launcher.DeferredExternalPluginsLaunchControl;
@@ -54,7 +56,8 @@ public final class MicrobotLauncher
 
 	public static void main(String[] args) throws Exception
 	{
-		CpuLimitLaunchArguments cpuLimitArguments = CpuLimitLaunchArguments.parse(args);
+		AccountsRootLaunchArguments accountsArguments = AccountsRootLaunchArguments.parse(args);
+		CpuLimitLaunchArguments cpuLimitArguments = CpuLimitLaunchArguments.parse(accountsArguments.getForwardedArguments());
 		CpuLimitLaunchControl.apply(cpuLimitArguments);
 		System.setProperty("microbot.recovery.prompt", "false");
 		IndexLaunchArguments indexArguments = IndexLaunchArguments.parse(cpuLimitArguments.getForwardedArguments());
@@ -63,6 +66,11 @@ public final class MicrobotLauncher
 		LowDetailLaunchArguments lowDetailArguments = LowDetailLaunchArguments.parse(disableSoundsArguments.getForwardedArguments());
 		FpsLaunchArguments fpsArguments = FpsLaunchArguments.parse(lowDetailArguments.getForwardedArguments());
 		JagexLaunchArguments jagexArguments = JagexLaunchArguments.parse(fpsArguments.getForwardedArguments());
+		AccountsRootLaunchControl.prepare(accountsArguments, jagexArguments);
+		if (accountsArguments.isHelp())
+		{
+			System.out.println("--accounts-root <directory>  Isolate Jagex account files; requires accounts-agent and Jagex launch credentials.");
+		}
 		configureHwidCharacter(jagexArguments);
 		ScriptLaunchArguments scriptArguments = ScriptLaunchArguments.parse(
 			jagexArguments.getForwardedArguments());

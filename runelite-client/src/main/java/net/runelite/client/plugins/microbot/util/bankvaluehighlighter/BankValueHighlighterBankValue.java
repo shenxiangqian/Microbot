@@ -6,9 +6,10 @@ package net.runelite.client.plugins.microbot.util.bankvaluehighlighter;
 
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.InventoryID;
@@ -200,7 +201,7 @@ class BankValueHighlighterBankValue
 		private static final Item[] EMPTY = new Item[0];
 		private Item[] items = EMPTY;
 		private boolean captured;
-		private final Long2ObjectOpenHashMap<CachedHighlight> highlights = new Long2ObjectOpenHashMap<>();
+		private final Map<Long, CachedHighlight> highlights = new HashMap<>();
 
 		private boolean capture(ItemContainer container)
 		{

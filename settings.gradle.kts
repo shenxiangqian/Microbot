@@ -33,6 +33,8 @@ include("client")
 project(":client").projectDir = file("./runelite-client")
 include("hwid-agent")
 project(":hwid-agent").projectDir = file("./hwid-agent")
+include("accounts-agent")
+project(":accounts-agent").projectDir = file("./accounts-agent")
 apply(from = "./common.settings.gradle.kts")
 
 includeBuild("cache")

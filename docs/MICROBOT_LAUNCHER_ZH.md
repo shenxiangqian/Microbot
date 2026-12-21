@@ -187,6 +187,8 @@ System.setProperty("microbot.recovery.prompt", "false");
 
 ## 六、Jagex 角色启动参数
 
+按角色隔离 Jagex 本地文件并共享游戏资源缓存，见 [账号目录隔离 Agent](ACCOUNTS_AGENT_ZH.md)。该功能使用独立的启动 Agent 和 `--accounts-root`，保留本节现有的初始化后角色选择流程。
+
 ### 6.1 参数接口
 
 支持以下参数：
