@@ -764,7 +764,7 @@ public class OverlayRenderer extends MouseAdapter
 		{
 			overlayDimension = overlay.render(graphics);
 		}
-		catch (Exception ex)
+		catch (Exception | LinkageError ex)
 		{
 			log.warn(DEDUPLICATE, "Error during overlay rendering", ex);
 			return;
