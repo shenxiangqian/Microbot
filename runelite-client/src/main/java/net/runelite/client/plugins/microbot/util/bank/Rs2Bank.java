@@ -1,5 +1,6 @@
 package net.runelite.client.plugins.microbot.util.bank;
 
+import net.runelite.client.plugins.microbot.util.Global;
 import net.runelite.client.plugins.microbot.util.item.Rs2EnsouledHead;
 import com.google.gson.Gson;
 import lombok.extern.slf4j.Slf4j;
@@ -1304,12 +1305,13 @@ public class Rs2Bank {
         }
 
         invokeMenu(xPromptOffset, rs2Item);
-        boolean foundEnterAmount = sleepUntil(() -> {
-            Widget widget = Rs2Widget.getWidget(InterfaceID.Chatbox.MES_TEXT);
-            return widget != null && widget.getText().equalsIgnoreCase("Enter amount:");
-        }, 5000);
+//        boolean foundEnterAmount = sleepUntil(() -> {
+//            Widget widget = Rs2Widget.getWidget(InterfaceID.Chatbox.MES_TEXT);
+//            return widget != null && widget.getText().equalsIgnoreCase("Enter amount:");
+//        }, 5000);
+        boolean foundEnterAmount = Global.sleepUntil(() -> Rs2Widget.isWidgetVisible(162, 44), 5000);
         if (!foundEnterAmount) return false;
-        Rs2Random.waitEx(1200, 100);
+//        Rs2Random.waitEx(1200, 100);
         Rs2Keyboard.typeString(String.valueOf(amount));
         Rs2Keyboard.enter();
         pendingRequestedQuantity = amount;
