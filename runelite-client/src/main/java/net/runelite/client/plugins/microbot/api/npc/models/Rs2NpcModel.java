@@ -16,7 +16,7 @@ import net.runelite.client.plugins.microbot.util.misc.Rs2UiHelper;
 import net.runelite.client.plugins.microbot.util.walker.Rs2Walker;
 import net.runelite.client.plugins.microbot.util.walker.recovery.CantReachTargetRecovery;
 
-import java.awt.Rectangle;
+import java.awt.*;
 import java.util.Arrays;
 import java.util.function.Predicate;
 import java.util.stream.IntStream;
@@ -297,16 +297,24 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                 log.error("Error interacting with NPC '{}' for action '{}': LocalPoint is null", npcName, action);
                 return false;
             }
-            if (!Rs2Camera.isTileOnScreen(localPoint)) {
-                Rs2Camera.turnTo(npc);
-            }
+//            if (!Rs2Camera.isTileOnScreen(localPoint)) {
+//                Rs2Camera.turnTo(npc);
+//            }
 
-            final Rectangle clickArea = Rs2UiHelper.clearActorClickArea(npc, npcName);
-            if (clickArea == null) {
+//            final Rectangle clickArea = Rs2UiHelper.clearActorClickArea(npc, npcName);
+//            if (clickArea == null) {
+//                return false;
+//            }
+
+            var clickbox = Microbot.getClientThread().runOnClientThreadOptional(() -> Perspective.getClickbox(Microbot.getClient(),
+                            Microbot.getClient().getTopLevelWorldView(), npc.getModel(), npc.getCurrentOrientation(), localPoint.getX(), localPoint.getY(),
+                            Perspective.getTileHeight(Microbot.getClient(), localPoint, npc.getWorldLocation().getPlane())))
+                    .orElse(null);
+            if (clickbox == null) {
                 return false;
             }
 
-            CantReachTargetRecovery.clicking(CantReachTargetRecovery.npcTarget(getIndex()));
+            //CantReachTargetRecovery.clicking(CantReachTargetRecovery.npcTarget(getIndex()));
             Microbot.doInvoke(new NewMenuEntry()
                             .param0(0)
                             .param1(0)
@@ -317,7 +325,7 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                             .actor(npc)
                             .option(action)
                     ,
-                    clickArea);
+                    clickbox.getBounds());
             return true;
 
         } catch (Exception ex) {
@@ -429,8 +437,15 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                 log.error("Error interacting with NPC '{}' for action '{}': LocalPoint is null", npcName, action);
                 return false;
             }
-            if (!Rs2Camera.isTileOnScreen(localPoint)) {
-                Rs2Camera.turnTo(npc);
+//            if (!Rs2Camera.isTileOnScreen(localPoint)) {
+//                Rs2Camera.turnTo(npc);
+//            }
+            var clickbox = Microbot.getClientThread().runOnClientThreadOptional(() -> Perspective.getClickbox(Microbot.getClient(),
+                            Microbot.getClient().getTopLevelWorldView(), npc.getModel(), npc.getCurrentOrientation(), localPoint.getX(), localPoint.getY(),
+                            Perspective.getTileHeight(Microbot.getClient(), localPoint, npc.getWorldLocation().getPlane())))
+                    .orElse(null);
+            if (clickbox == null) {
+                return false;
             }
 
             Microbot.doInvoke(new NewMenuEntry()
@@ -443,7 +458,7 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                             .actor(npc)
                             .option(action)
                     ,
-                    Rs2UiHelper.getActorClickbox(npc));
+                    clickbox.getBounds());
             return true;
 
         } catch (Exception ex) {
@@ -534,10 +549,17 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                 log.error("Error interacting with NPC '{}' for action '{}': LocalPoint is null", npcName, action);
                 return false;
             }
-            if (!Rs2Camera.isTileOnScreen(localPoint)) {
-                Rs2Camera.turnTo(npc);
-            }
+//            if (!Rs2Camera.isTileOnScreen(localPoint)) {
+//                Rs2Camera.turnTo(npc);
+//            }
 
+            var clickbox = Microbot.getClientThread().runOnClientThreadOptional(() -> Perspective.getClickbox(Microbot.getClient(),
+                            Microbot.getClient().getTopLevelWorldView(), npc.getModel(), npc.getCurrentOrientation(), localPoint.getX(), localPoint.getY(),
+                            Perspective.getTileHeight(Microbot.getClient(), localPoint, npc.getWorldLocation().getPlane())))
+                    .orElse(null);
+            if (clickbox == null) {
+                return false;
+            }
 
             if (isQuick) {
                 Microbot.doInvokeQuick(new NewMenuEntry()
@@ -550,7 +572,7 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                                 .actor(npc)
                                 .option(action)
                         ,
-                        Rs2UiHelper.getActorClickbox(npc));
+                        clickbox.getBounds());
             } else {
                 Microbot.doInvoke(new NewMenuEntry()
                                 .param0(0)
@@ -562,7 +584,7 @@ public class Rs2NpcModel extends Rs2ActorModel implements IEntity
                                 .actor(npc)
                                 .option(action)
                         ,
-                        Rs2UiHelper.getActorClickbox(npc));
+                        clickbox.getBounds());
             }
 
             return true;
